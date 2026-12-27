@@ -8,7 +8,7 @@ import {
   type HandoffPackage,
   type HandoffSummary,
 } from "../api";
-import { formatDate, shortId, timeAgo } from "../format";
+import { changeLabel, formatDate, lastInstructions, shortId, taskText, timeAgo } from "../format";
 import { usePoll } from "../hooks";
 import { buildTimeline } from "../timeline";
 import { Timeline } from "../components/Timeline";
@@ -136,15 +136,15 @@ function ReviewContent({ pkg, summary }: { pkg: HandoffPackage; summary: Handoff
 
       <div className="grid-2">
         <Card title={`Completed (${pkg.progress.completed_tasks.length})`}>
-          <TaskList items={pkg.progress.completed_tasks.map((t) => t.description)} mark="✓" empty="Nothing reported as completed." />
+          <TaskList items={pkg.progress.completed_tasks.map(taskText)} mark="✓" empty="Nothing reported as completed." />
         </Card>
         <Card title={`Remaining (${pkg.progress.pending_tasks.length + (pkg.progress.current_task ? 1 : 0)})`}>
           {pkg.progress.current_task && (
             <p className="current-task">
-              <span className="chip tone-info">in progress</span> {pkg.progress.current_task.description}
+              <span className="chip tone-info">in progress</span> {taskText(pkg.progress.current_task)}
             </p>
           )}
-          <TaskList items={pkg.progress.pending_tasks.map((t) => t.description)} mark="○" empty="No pending tasks listed." />
+          <TaskList items={pkg.progress.pending_tasks.map(taskText)} mark="○" empty="No pending tasks listed." />
         </Card>
       </div>
 
@@ -192,7 +192,7 @@ function ReviewContent({ pkg, summary }: { pkg: HandoffPackage; summary: Handoff
                       {c.original_path && <span className="muted"> ← {c.original_path}</span>}
                       {c.sensitive && <Chip tone="attention">content withheld</Chip>}
                     </td>
-                    <td>{c.change_type}</td>
+                    <td>{changeLabel(c)}</td>
                     <td>
                       <Chip tone={c.provenance === "verified" ? "success" : c.provenance === "contradicted" ? "danger" : "neutral"}>
                         {c.provenance === "verified" ? "confirmed by git" : c.provenance === "contradicted" ? "claimed, not in git" : "reported only"}
@@ -229,6 +229,12 @@ function ReviewContent({ pkg, summary }: { pkg: HandoffPackage; summary: Handoff
           <TaskList items={pkg.constraints} mark="!" empty="None recorded." />
         </Card>
       </div>
+
+      {pkg.dependencies.length > 0 && (
+        <Card title="Dependencies">
+          <TaskList items={pkg.dependencies} mark="+" empty="" />
+        </Card>
+      )}
 
       <Card title="Known issues">
         {pkg.known_issues.length ? (
@@ -331,11 +337,18 @@ function DecisionPanel({ detail, events, onChanged }: { detail: Detail; events: 
   const token = useToken();
   const agents = usePoll(() => api.agents(), [], 0);
   const [dest, setDest] = useState("");
-  const [instructions, setInstructions] = useState(detail.package.continuation_instructions ?? "");
+  const [instructions, setInstructions] = useState(detail.package.continuation_instructions ?? lastInstructions(detail.approvals));
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmApprove, setConfirmApprove] = useState(false);
+  // This page refreshes itself, so a new checkpoint can replace the one being
+  // read. Approval is for the revision that was read: ask to look again.
+  const [reviewed, setReviewed] = useState(s.checkpoint_revision);
+  const outdated = s.checkpoint_revision !== reviewed;
+  useEffect(() => {
+    if (outdated) setConfirmApprove(false);
+  }, [outdated]);
 
   useEffect(() => {
     // Default to an installed agent other than the source.
@@ -380,6 +393,17 @@ function DecisionPanel({ detail, events, onChanged }: { detail: Detail; events: 
             <p className="small muted">
               Nothing has been sent to any agent yet. Review the handoff, choose who continues, and approve.
             </p>
+            {outdated && (
+              <div className="note tone-attention" role="alert">
+                <strong>A new checkpoint arrived.</strong> This page now shows revision {s.checkpoint_revision}, not revision {reviewed}.
+                Read it again before you approve.
+                <div style={{ marginTop: 8 }}>
+                  <button className="btn btn-ghost btn-sm" onClick={() => setReviewed(s.checkpoint_revision)}>
+                    I have read revision {s.checkpoint_revision}
+                  </button>
+                </div>
+              </div>
+            )}
             <Field label="Destination agent">
               <AgentSelect agents={agents.data ?? []} value={dest} onChange={setDest} source={s.source_agent.agent} />
             </Field>
@@ -393,13 +417,13 @@ function DecisionPanel({ detail, events, onChanged }: { detail: Detail; events: 
               />
             </Field>
             {!confirmApprove ? (
-              <button className="btn btn-primary" disabled={!dest} onClick={() => setConfirmApprove(true)}>
+              <button className="btn btn-primary" disabled={!dest || outdated} onClick={() => setConfirmApprove(true)}>
                 Approve & deliver to {dest || "…"}
               </button>
             ) : (
               <div className="confirm">
                 <p>
-                  Deliver revision {s.checkpoint_revision} to <strong>{dest}</strong>? It takes ownership of this project until it finishes.
+                  Deliver revision {reviewed} to <strong>{dest}</strong>? It takes ownership of this project until it finishes.
                 </p>
                 <div className="row gap-sm">
                   <button
@@ -410,7 +434,7 @@ function DecisionPanel({ detail, events, onChanged }: { detail: Detail; events: 
                         api.approve(id, {
                           destination_agent: dest,
                           continuation_instructions: instructions.trim() || null,
-                          reviewed_revision: s.checkpoint_revision,
+                          reviewed_revision: reviewed,
                         }),
                       )
                     }
@@ -687,10 +711,10 @@ function AdapterCard({ name, status, role }: { name: string; status?: AgentStatu
   return (
     <Card title={`${status?.display_name ?? name} · ${role}`}>
       {status && <JsonView value={status} />}
-      {setup.data?.mcp_command && (
+      {setup.data?.mcp_command_line && (
         <>
           <h4>MCP registration</h4>
-          <Code copy>{setup.data.mcp_command.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ")}</Code>
+          <Code copy>{setup.data.mcp_command_line}</Code>
         </>
       )}
       {setup.data?.guard_snippet && (

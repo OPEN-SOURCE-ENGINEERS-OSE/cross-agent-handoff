@@ -157,6 +157,20 @@ class FileChange(_Model):
     provenance: Provenance = Provenance.VERIFIED
     sensitive: bool = Field(default=False, description="Content excluded from diffs")
 
+    @property
+    def change_label(self) -> str:
+        """The change as shown to people. For a contradicted claim there is
+        none: "modified" would read as if git had seen one."""
+        return "no change" if self.provenance == Provenance.CONTRADICTED else self.change_type
+
+    @property
+    def provenance_label(self) -> str:
+        return {
+            Provenance.VERIFIED: "confirmed by git",
+            Provenance.REPORTED: "reported only",
+            Provenance.CONTRADICTED: "claimed, not in git",
+        }[self.provenance]
+
 
 class DiffReference(_Model):
     path: str = Field(description="Path relative to the handoff store directory")

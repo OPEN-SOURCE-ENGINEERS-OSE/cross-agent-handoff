@@ -82,8 +82,9 @@ def render_briefing(pkg: HandoffPackage, drift: DriftReport | None = None, *, cl
     a(_bullets([t.description + (f" — {t.notes}" if t.notes else "") for t in pkg.progress.completed_tasks]))
     a("")
     if pkg.progress.current_task:
+        t = pkg.progress.current_task
         a("### In progress when interrupted")
-        a(f"- {pkg.progress.current_task.description}")
+        a(f"- {t.description}" + (f" — {t.notes}" if t.notes else ""))
         a("")
     a("### Pending")
     a(_bullets([t.description + (f" — {t.notes}" if t.notes else "") for t in pkg.progress.pending_tasks]))
@@ -111,7 +112,7 @@ def render_briefing(pkg: HandoffPackage, drift: DriftReport | None = None, *, cl
         a("|---|---|---|")
         for c in ws.changes:
             note = " (content withheld: sensitive)" if c.sensitive else ""
-            a(f"| `{c.path}`{note} | {c.change_type} | {c.provenance.value} |")
+            a(f"| `{c.path}`{note} | {c.change_label} | {c.provenance_label} |")
         a("")
     contradicted = [c.path for c in ws.changes if c.provenance == Provenance.CONTRADICTED]
     if contradicted:

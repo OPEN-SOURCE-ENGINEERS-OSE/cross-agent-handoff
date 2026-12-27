@@ -24,19 +24,23 @@ const LABELS: Record<StageKey, string> = {
 
 const ENDED_BADLY: HandoffStatus[] = ["FAILED", "REJECTED", "CANCELLED"];
 
+/** A failed handoff that waits for approval again: reopened, or saved again with a new checkpoint. */
+const startsNewAttempt = (e: AuditEvent) =>
+  e.kind === "reopened" || (e.from_status === "FAILED" && e.to_status === "PENDING_APPROVAL");
+
 /**
  * Derive the seven-stage execution timeline from the audit log.
  *
- * A "reopened" event starts a new attempt, so stages from approval onwards
- * only consider events after the most recent reopen.
+ * Stages from approval onwards only consider the latest attempt; an approval
+ * or delivery from before a failure no longer counts.
  */
 export function buildTimeline(summary: HandoffSummary, events: AuditEvent[]): Stage[] {
-  const lastReopen = events.map((e) => e.kind).lastIndexOf("reopened");
-  const attempt = lastReopen >= 0 ? events.slice(lastReopen + 1) : events;
+  const lastStart = events.map(startsNewAttempt).lastIndexOf(true);
+  const attempt = lastStart >= 0 ? events.slice(lastStart + 1) : events;
 
   const last = (list: AuditEvent[], pred: (e: AuditEvent) => boolean) => [...list].reverse().find(pred);
   const created = events.find((e) => e.kind === "created");
-  const checkpoint = last(events, (e) => e.to_status === "CHECKPOINTED");
+  const checkpoint = last(events, (e) => e.to_status === "CHECKPOINTED" || (startsNewAttempt(e) && e.kind !== "reopened"));
   const pkg = last(events, (e) => e.to_status === "PENDING_APPROVAL" && e.kind !== "reopened") ?? last(events, (e) => e.to_status === "PENDING_APPROVAL");
   const approved = last(attempt, (e) => e.kind === "approved");
   const rejected = last(attempt, (e) => e.kind === "rejected");

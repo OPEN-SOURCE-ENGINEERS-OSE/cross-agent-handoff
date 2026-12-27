@@ -48,7 +48,7 @@ from .security import SecretRedactor
 from .state import EXPIRABLE, RELEASED, TERMINAL, HandoffStatus
 from .storage import ConcurrentModification, DuplicateIdempotencyKey, NotFound, ProjectBusy, Store, sha256_text  # noqa: F401
 from .verify import compare_workspace, validate_claims
-from .workspace import WorkspaceInspector
+from .workspace import GitError, WorkspaceInspector  # noqa: F401
 
 S = HandoffStatus
 HOME_DIRNAME = ".agent-handoff"
@@ -119,6 +119,8 @@ class HandoffConfig:
 
     @classmethod
     def for_project(cls, path: Path | str = ".", database_url: str | None = None) -> HandoffConfig:
+        if not Path(path).is_dir():
+            raise HandoffError(f"project directory not found: {path}")
         root = WorkspaceInspector(path).root
         home = root / HOME_DIRNAME
         url = database_url or os.environ.get("AGENT_HANDOFF_DATABASE_URL") or f"sqlite:///{(home / 'state.db').as_posix()}"
@@ -259,9 +261,14 @@ class HandoffService:
         return [_summary(r) for r in rows]
 
     def get_package(self, handoff_id: str, revision: int | None = None) -> HandoffPackage:
-        """The latest approved package if one exists, else the checkpoint."""
+        """The approved package while an approval is in force, else the latest
+        checkpoint.
+
+        A reopen or a new checkpoint ends the approval (and clears the
+        destination). Returning the old approved package after that would show
+        the developer one revision while they approve another."""
         with self.store.tx() as c:
-            if revision is None:
+            if revision is None and self.store.get(c, handoff_id)["destination_agent"]:
                 approved = [a for a in self.store.list_approvals(c, handoff_id) if a["decision"] == "approved"]
                 if approved:
                     return HandoffPackage.model_validate_json(approved[-1]["package_json"])
@@ -395,13 +402,14 @@ class HandoffService:
         new_trigger = trigger or HandoffTrigger(row["trigger"])
         pkg = self._build_package(handoff_id, rev, data, source, new_trigger, test_command, now, expires, extra_findings)
         pkg_json = self._serialize_checked(pkg)
+        objective = pkg.task.objective[:500]  # the title in lists; already redacted
         with self.store.tx() as c:
             digest = self.store.add_checkpoint(c, handoff_id, rev, pkg_json)
             if status == S.PENDING_APPROVAL:
                 self.store.transition(
                     c, handoff_id, S.PENDING_APPROVAL, S.CHECKPOINTED, actor=actor,
                     detail={"revision": rev, "package_sha256": digest, "trigger": str(new_trigger)},
-                    values={"checkpoint_revision": rev, "trigger": str(new_trigger)},
+                    values={"checkpoint_revision": rev, "trigger": str(new_trigger), "objective": objective},
                 )
                 self.store.transition(
                     c, handoff_id, S.CHECKPOINTED, S.PENDING_APPROVAL, actor="system",
@@ -415,7 +423,11 @@ class HandoffService:
                         "checkpoint_revision": rev,
                         "expires_at": expires,
                         "destination_agent": None,
+                        "acknowledged_by": None,
+                        "claimed_by": None,
+                        "ack_deadline": None,
                         "trigger": str(new_trigger),
+                        "objective": objective,
                     },
                 )
             return _summary(self.store.get(c, handoff_id))
@@ -434,9 +446,14 @@ class HandoffService:
     ) -> HandoffPackage:
         # Run tests first: anything the test run writes (caches, reports) is then
         # part of the snapshot rather than showing up as drift straight away.
-        executed = self._run_tests(test_command) if test_command else None
+        executed = None
+        written_by_tests: set[str] = set()
+        if test_command:
+            before = {c.path for c in self.inspector.changes()}
+            executed = self._run_tests(test_command)
+            written_by_tests = {c.path for c in self.inspector.changes()} - before
         snapshot = self.inspector.snapshot()
-        changes, findings = validate_claims(data, snapshot, str(self.inspector.root))
+        changes, findings = validate_claims(data, snapshot, str(self.inspector.root), written_by_tests)
         findings = [*(extra_findings or []), *findings]
         snapshot = snapshot.model_copy(update={"changes": changes})
 
@@ -536,7 +553,8 @@ class HandoffService:
                 timeout=TEST_TIMEOUT_S,
             )
             out = (proc.stdout + b"\n" + proc.stderr).decode("utf-8", "replace")
-            tail = self.redactor.redact(out[-4000:]).text
+            # Redact before cutting: half a key matches no pattern.
+            tail = self.redactor.redact(out).text[-4000:]
             return TestResult(
                 command=command,
                 outcome="passed" if proc.returncode == 0 else "failed",
@@ -550,7 +568,7 @@ class HandoffService:
 
     def _serialize_checked(self, pkg: HandoffPackage) -> str:
         text = pkg.model_dump_json(indent=2)
-        self.redactor.assert_no_secrets(text)
+        self.redactor.assert_no_secrets_json(text)
         return text
 
     # ------------------------------------------------------------------ #
@@ -595,6 +613,9 @@ class HandoffService:
                 kind="approved",
                 detail={"destination": destination.agent, "revision": pkg.checkpoint_revision, "package_sha256": digest},
                 values={"destination_agent": destination.model_dump(mode="json")},
+                # A checkpoint saved since the read above changes the revision:
+                # this then fails, and the retry reports a stale review.
+                expected_revision=pkg.checkpoint_revision,
             )
             self.store.add_approval(
                 c,
@@ -657,14 +678,14 @@ class HandoffService:
         pkg_json: str = approval["package_json"]
         if sha256_text(pkg_json) != approval["package_sha256"]:
             raise DeliveryFailed("approved package does not match its recorded hash")
-        self.redactor.assert_no_secrets(pkg_json)
+        self.redactor.assert_no_secrets_json(pkg_json)
         pkg = HandoffPackage.model_validate_json(pkg_json)
         dest = pkg.destination_agent
         assert dest is not None
 
         files = {"package.json": pkg_json, "BRIEFING.md": render_briefing(pkg)}
         if pkg.workspace.git_diff_reference:
-            diff_text = (self.config.home / pkg.workspace.git_diff_reference.path).read_bytes().decode("utf-8")
+            diff_text = self._read_diff(pkg.workspace.git_diff_reference)
             if sha256_text(diff_text) != pkg.workspace.git_diff_reference.sha256:
                 raise DeliveryFailed("stored diff does not match the checkpoint hash")
             self.redactor.assert_no_secrets(diff_text)
@@ -714,6 +735,14 @@ class HandoffService:
                 out.append(s)
         return out
 
+    def resumable(self, agent: str, session_id: str | None = None) -> list[HandoffSummary]:
+        """What ``resume`` without an id means: handoffs waiting to be picked
+        up, else the one ``session_id`` already owns, so that session can read
+        its briefing again."""
+        rows = self.inbox(agent)
+        waiting = [s for s in rows if s.status == S.DISPATCHED]
+        return waiting or [s for s in rows if session_id and (s.acknowledged_by or {}).get("session_id") == session_id]
+
     def receive(self, handoff_id: str, agent: str) -> Received:
         """Load a delivered handoff for the destination agent and compare it
         with the live workspace. Read-only."""
@@ -728,7 +757,10 @@ class HandoffService:
         if dest.get("agent") != agent:
             raise WrongAgent(f"handoff was approved for '{dest.get('agent')}', not '{agent}'")
 
-        pkg_json = self.mailbox.read(agent, handoff_id, "package.json")
+        try:
+            pkg_json = self.mailbox.read(agent, handoff_id, "package.json")
+        except MailboxError as e:
+            raise DeliveryFailed(f"{e}. To send it again, {_how_to_resend(handoff_id)}.") from e
         if not approval or sha256_text(pkg_json) != approval[-1]["package_sha256"]:
             raise DeliveryFailed("mailbox package does not match the approved package")
         pkg = HandoffPackage.model_validate_json(pkg_json)
@@ -768,13 +800,17 @@ class HandoffService:
             if prior.get("session_id") == session_id:
                 self.store.add_event(c, handoff_id, actor, "duplicate_ack_ignored", detail={"session_id": session_id})
                 return AckResult(handoff_id, status, True, session_id)
+        owner = prior.get("session_id")
+        if status == S.COMPLETED:
+            message = f"handoff was already completed by session {owner}"
+        else:
+            message = (
+                f"handoff already acknowledged by session {owner}, and only that session may work on it. "
+                f"If that session is gone, {_how_to_resend(handoff_id)}."
+            )
         self._audit_refusal(
             handoff_id, actor, "duplicate_ack_rejected",
-            {"session_id": session_id, "owner_session": prior.get("session_id")},
-            DuplicateAcknowledgment(
-                f"handoff already acknowledged by session {prior.get('session_id')}; "
-                "the developer can cancel and re-approve it if that session is gone"
-            ),
+            {"session_id": session_id, "owner_session": owner}, DuplicateAcknowledgment(message),
         )
 
     def _audit_refusal(self, handoff_id: str, actor: str, kind: str, detail: dict[str, Any], exc: Exception):
@@ -790,6 +826,8 @@ class HandoffService:
             row = self.store.get(c, handoff_id)
             status = S(row["status"])
             owner = row["acknowledged_by"] or {}
+        if not owner:
+            raise InvalidState(f"handoff is {status}; acknowledge it before starting")
         if owner.get("agent") != agent or owner.get("session_id") != session_id:
             self._audit_refusal(
                 handoff_id, f"agent:{agent}", "duplicate_execution_rejected",
@@ -804,7 +842,7 @@ class HandoffService:
             if status == S.IN_PROGRESS:
                 return _summary(row)  # idempotent
             if status != S.ACKNOWLEDGED:
-                raise InvalidState(f"handoff is {status}; acknowledge it before starting")
+                raise InvalidState(f"handoff is {status}; it can no longer be started")
             self.store.transition(
                 c, handoff_id, S.ACKNOWLEDGED, S.IN_PROGRESS, actor=f"agent:{agent}", kind="started",
                 values={"claimed_by": {"agent": agent, "session_id": session_id}},
@@ -816,10 +854,14 @@ class HandoffService:
         with self.store.tx() as c:
             row = self.store.get(c, handoff_id)
             claim = row["claimed_by"] or {}
+            if not claim:
+                raise InvalidState(f"handoff is {row['status']}; start it before completing it")
             if claim.get("agent") != agent or claim.get("session_id") != session_id:
                 raise DuplicateExecution("only the session that started this handoff can complete it")
             if row["status"] == S.COMPLETED:
                 return _summary(row)
+            if row["status"] != S.IN_PROGRESS:  # e.g. the developer marked it failed meanwhile
+                raise InvalidState(f"handoff is {row['status']}; it can no longer be completed")
             text = self.redactor.redact(summary).text if summary else None
             self.store.transition(
                 c, handoff_id, S.IN_PROGRESS, S.COMPLETED, actor=f"agent:{agent}", kind="completed",
@@ -935,9 +977,18 @@ class HandoffService:
         ref = self.get_package(handoff_id).workspace.git_diff_reference
         if ref is None:
             return None
-        text = (self.config.home / ref.path).read_bytes().decode("utf-8")
+        text = self._read_diff(ref)
         self.redactor.assert_no_secrets(text)
         return text
+
+    def _read_diff(self, ref: DiffReference) -> str:
+        try:
+            return (self.config.home / ref.path).read_bytes().decode("utf-8")
+        except OSError as e:
+            raise DeliveryFailed(
+                f"the stored diff cannot be read ({e.strerror}: {ref.path}). "
+                "To hand this work over, cancel this handoff and save a new checkpoint."
+            ) from e
 
     def verify(self, handoff_id: str) -> DriftReport:
         pkg = self.get_package(handoff_id)
@@ -1071,6 +1122,11 @@ class HandoffService:
         return expired
 
 
+def _how_to_resend(handoff_id: str) -> str:
+    ref = handoff_id[:12]
+    return f"the developer can run `handoff fail {ref} --reason ...` and then `handoff reopen {ref}`"
+
+
 def _summary(row: dict[str, Any]) -> HandoffSummary:
     return HandoffSummary(
         handoff_id=row["id"],
@@ -1092,5 +1148,5 @@ def _summary(row: dict[str, Any]) -> HandoffSummary:
     )
 
 
-def load_checkpoint_input(text: str) -> CheckpointInput:
-    return CheckpointInput.model_validate(json.loads(text))
+def load_checkpoint_input(data: str | bytes) -> CheckpointInput:
+    return CheckpointInput.model_validate(json.loads(data))

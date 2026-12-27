@@ -54,7 +54,7 @@ def check_invariants(svc: HandoffService) -> None:
         # agent is preceded by an approval in the same cycle.
         cycle: list = []
         for e in changes:
-            if e.kind == "reopened":
+            if e.from_status == S.FAILED and e.to_status == S.PENDING_APPROVAL:  # reopened or re-checkpointed
                 cycle = []
             cycle.append(e)
             if e.to_status == S.DISPATCHED:

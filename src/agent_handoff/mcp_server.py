@@ -22,7 +22,6 @@ from .adapters import get_adapter
 from .agents import resolve_agent
 from .models import CheckpointInput, HandoffTrigger
 from .service import HandoffConfig, HandoffService
-from .state import HandoffStatus
 
 
 class HandoffTools:
@@ -50,9 +49,14 @@ class HandoffTools:
         if handoff_id:
             hid = self._id(handoff_id)
         else:
-            waiting = [s for s in self.svc.inbox(self.agent) if s.status == HandoffStatus.DISPATCHED]
+            waiting = self.svc.resumable(self.agent, self.session_id)
             if not waiting:
-                return f"No dispatched handoffs are waiting for {self.agent}."
+                taken = [
+                    f"\nHandoff {s.handoff_id[:12]} is {s.status.value} in another {self.agent} session "
+                    f"({(s.acknowledged_by or {}).get('session_id')}); leave it to that session and tell the developer."
+                    for s in self.svc.inbox(self.agent)
+                ]
+                return f"No dispatched handoffs are waiting for {self.agent}." + "".join(taken)
             if len(waiting) > 1:
                 ids = ", ".join(s.handoff_id[:12] for s in waiting)
                 return f"Several handoffs are waiting ({ids}); call handoff_resume with one handoff_id."

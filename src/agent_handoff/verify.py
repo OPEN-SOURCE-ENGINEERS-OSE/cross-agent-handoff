@@ -7,7 +7,9 @@ receiving agent see what changed between the checkpoint and *now*.
 
 from __future__ import annotations
 
-from pathlib import PurePosixPath
+import os
+from collections.abc import Collection
+from pathlib import Path, PurePosixPath
 
 from .models import (
     CheckpointInput,
@@ -26,10 +28,29 @@ def _norm(path: str) -> str:
     return str(PurePosixPath(p))
 
 
+def _claimed_path(claimed: str, root: str) -> str:
+    """A claimed path as git reports it: relative to the project root. Agents
+    often report absolute paths, sometimes through a symlink."""
+    p = Path(claimed.strip())
+    if p.is_absolute():
+        try:
+            return (Path(os.path.realpath(p.parent)) / p.name).relative_to(root).as_posix()
+        except ValueError:
+            pass  # outside the project
+    return _norm(claimed)
+
+
 def validate_claims(
-    data: CheckpointInput, snapshot: WorkspaceSnapshot, workspace_root: str
+    data: CheckpointInput,
+    snapshot: WorkspaceSnapshot,
+    workspace_root: str,
+    written_by_tests: Collection[str] = (),
 ) -> tuple[list[FileChange], list[Finding]]:
-    """Return the (annotated) file list and validation findings."""
+    """Return the (annotated) file list and validation findings.
+
+    ``written_by_tests``: changed files that only appeared while the test
+    command ran. They belong to the snapshot, but not mentioning them is no
+    omission by the agent."""
     findings: list[Finding] = []
     changes = [c.model_copy() for c in snapshot.changes]
     actual = {_norm(c.path) for c in changes} | {_norm(c.original_path) for c in changes if c.original_path}
@@ -47,30 +68,35 @@ def validate_claims(
                 FileChange(path=_norm(claimed), change_type="modified", provenance=Provenance.REPORTED)
             )
     else:
-        root = workspace_root.replace("\\", "/").rstrip("/") + "/"
-        for claimed in data.files_touched:
-            p = _norm(claimed)
-            if p.startswith(root):
-                p = p[len(root):]
+        claimed_paths = list(dict.fromkeys(_claimed_path(c, workspace_root) for c in data.files_touched))
+        for p in claimed_paths:
             if p not in actual:
                 findings.append(
                     Finding(
                         code="CLAIMED_FILE_UNCHANGED",
                         severity="warning",
                         message=f"Agent reported touching '{p}', but git shows no uncommitted change to it "
-                        "(it may already be committed, reverted, or the claim is wrong).",
+                        "(it may be committed already, reverted, ignored by git, or the claim is wrong).",
                     )
                 )
                 changes.append(FileChange(path=p, change_type="modified", provenance=Provenance.CONTRADICTED))
-        claimed_set = {_norm(c) for c in data.files_touched}
-        unreported = sorted(a for a in actual if a not in claimed_set)
-        if data.files_touched and unreported:
+        from_tests = sorted(actual & set(written_by_tests) - set(claimed_paths))
+        if from_tests:
+            findings.append(
+                Finding(
+                    code="TEST_RUN_WROTE_FILES",
+                    severity="info",
+                    message="These files appeared while the test command ran: " + _listed(from_tests)
+                    + ". Add them to .gitignore if they are only caches or reports.",
+                )
+            )
+        unreported = sorted(actual - set(claimed_paths) - set(from_tests))
+        if claimed_paths and unreported:
             findings.append(
                 Finding(
                     code="UNREPORTED_CHANGES",
                     severity="info",
-                    message="Git shows changes the agent did not mention: " + ", ".join(unreported[:20])
-                    + (" ..." if len(unreported) > 20 else ""),
+                    message="Git shows changes the agent did not mention: " + _listed(unreported),
                 )
             )
 
@@ -145,6 +171,10 @@ def compare_workspace(checkpoint: WorkspaceSnapshot, current: WorkspaceSnapshot)
         no_longer_changed=gone,
         messages=msgs,
     )
+
+
+def _listed(paths: list[str]) -> str:
+    return ", ".join(paths[:20]) + (" ..." if len(paths) > 20 else "")
 
 
 def _short(sha: str | None) -> str:

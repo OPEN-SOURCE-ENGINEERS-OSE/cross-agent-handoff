@@ -36,6 +36,8 @@ def _run_git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedP
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=_GIT_TIMEOUT)
     except FileNotFoundError as e:  # git not installed
         raise GitError("git executable not found") from e
+    except subprocess.TimeoutExpired as e:
+        raise GitError(f"git {' '.join(args[:1])} did not finish within {_GIT_TIMEOUT} seconds") from e
     if check and proc.returncode != 0:
         raise GitError(f"git {' '.join(args)} failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
     return proc

@@ -392,15 +392,19 @@ class Store(UsageStoreMixin):
         detail: Mapping[str, Any] | None = None,
         values: Mapping[str, Any] | None = None,
         reason: str | None = None,
+        expected_revision: int | None = None,
     ) -> None:
         assert_transition(expected, target)
         now = _utcnow()
         if target == S.APPROVED:
             agent = (values or {}).get("destination_agent", {}).get("agent", "?")
             self._acquire_lock(conn, handoff_id, agent, now)
+        where = [handoffs.c.id == handoff_id, handoffs.c.status == str(expected)]
+        if expected_revision is not None:
+            where.append(handoffs.c.checkpoint_revision == expected_revision)
         res = conn.execute(
             update(handoffs)
-            .where(handoffs.c.id == handoff_id, handoffs.c.status == str(expected))
+            .where(*where)
             .values(
                 status=str(target),
                 status_reason=reason,

@@ -9,7 +9,8 @@ There is deliberately no endpoint that runs test commands, launches agents
 or runs other shell commands.
 
 Requests must carry a localhost ``Host`` header (DNS-rebinding protection),
-and the built web UI (``frontend/`` -> ``webui/``) is served at ``/``.
+and changes requested by a page of another website are refused (its ``Origin``
+gives it away). The built web UI (``frontend/`` -> ``webui/``) is served at ``/``.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import secrets
 import time
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
@@ -26,13 +28,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
-from .adapters import all_adapters, default_server_argv, get_adapter
+from .adapters import all_adapters, default_server_argv, get_adapter, shell_join
 from .agents import UnknownAgent, resolve_agent
 from .models import AuditEvent, CheckpointInput, DriftReport, HandoffPackage, HandoffSummary, HandoffTrigger
 from .security import SecretLeakError
 from .service import (
     DuplicateAcknowledgment,
     DuplicateExecution,
+    GitError,
     HandoffConfig,
     HandoffError,
     HandoffService,
@@ -83,12 +86,20 @@ class HandoffDetailResponse(BaseModel):
 
 def require_developer(request: Request, x_approval_token: Annotated[str | None, Header()] = None) -> str:
     expected: str = request.app.state.approval_token
-    if not x_approval_token or not secrets.compare_digest(x_approval_token, expected):
+    # Bytes: compare_digest refuses strings with non-ASCII characters.
+    if not x_approval_token or not secrets.compare_digest(x_approval_token.encode(), expected.encode()):
         raise HTTPException(status_code=401, detail="developer approval token required")
     return "developer:ui"
 
 
 Developer = Annotated[str, Depends(require_developer)]
+
+
+def _origin_host(origin: str) -> str | None:
+    try:
+        return urlsplit(origin).hostname
+    except ValueError:  # malformed
+        return None
 
 
 WEBUI_DIR = Path(__file__).parent / "webui"
@@ -109,7 +120,18 @@ def create_app(
     app = FastAPI(title="Cross-Agent Handoff", version=__version__)
     app.state.service = svc
     app.state.approval_token = approval_token
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts or LOCAL_HOSTS)
+    hosts = allowed_hosts or LOCAL_HOSTS
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
+
+    @app.middleware("http")
+    async def _refuse_other_websites(request: Request, call_next):
+        # Any page open in the developer's browser can send requests to
+        # localhost. Browsers add Origin to those; agents and scripts don't.
+        origin = request.headers.get("origin")
+        if origin and request.method not in ("GET", "HEAD", "OPTIONS") and _origin_host(origin) not in hosts:
+            return JSONResponse(status_code=403, content={"detail": "requests from other websites are not accepted"})
+        return await call_next(request)
+
     agent_cache: dict[str, Any] = {"at": 0.0, "data": None}
 
     @app.exception_handler(NotFound)
@@ -128,7 +150,7 @@ def create_app(
     async def _ua(_, e: UnknownAgent):
         return JSONResponse(status_code=422, content={"detail": str(e)})
 
-    for exc in (HandoffError, InvalidTransition, ConcurrentModification, ProjectBusy, DuplicateAcknowledgment, DuplicateExecution):
+    for exc in (HandoffError, InvalidTransition, ConcurrentModification, ProjectBusy, DuplicateAcknowledgment, DuplicateExecution, GitError):
         app.add_exception_handler(exc, lambda _, e: JSONResponse(status_code=409, content={"detail": str(e)}))
 
     # ------------------------------------------------------------------ #
@@ -154,6 +176,7 @@ def create_app(
         return {
             "agent": s.agent,
             "mcp_command": s.mcp_command,
+            "mcp_command_line": shell_join(s.mcp_command) if s.mcp_command else None,  # quoted, ready to paste
             "mcp_config_snippet": s.mcp_config_snippet,
             "guard_snippet": s.guard_snippet,
             "notes": s.notes,
