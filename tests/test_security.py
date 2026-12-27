@@ -1,3 +1,6 @@
+import json
+import time
+
 import pytest
 
 from agent_handoff.security import SecretLeakError, SecretRedactor, is_sensitive_path
@@ -90,3 +93,41 @@ def test_redaction_is_idempotent():
 )
 def test_sensitive_paths(path, expected):
     assert is_sensitive_path(path) is expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'curl "https://x.example/login?token=${TOKEN}&password=hunter2hunter2"',  # after a value that is no secret
+        "https://x.example/cb?access_token=$T&client_secret=hunter2hunter2",
+        'token = password = "hunter2hunter2"',  # a value that is also the next name
+        "my_db://admin:hunter2hunter2@db.internal/app",
+        "使用token:hunter2hunter2 登录",  # no space before the name
+        "Test login: a@b.example (password: hunter2hunter2).",
+    ],
+)
+def test_secrets_next_to_other_text_are_found(text):
+    assert "hunter2hunter2" not in R.redact(text).text
+    assert R.redact(R.redact(text).text).total == 0
+
+
+def test_type_hints_in_brackets_are_not_secrets():
+    code = "def refresh(self, token: AuthToken) -> None:\n    login(password=user_password)"
+    assert R.redact(code).text == code
+
+
+def test_long_unbroken_lines_are_scanned_quickly():
+    # Minified files and SVG paths. This took minutes when the time grew with
+    # the square of the line length.
+    line = "-1.5.25-3.75" * 20_000  # 240 KB
+    started = time.perf_counter()
+    assert R.redact(line).text == line
+    assert time.perf_counter() - started < 10
+
+
+def test_json_gate_reads_strings_not_escapes():
+    # In JSON the line breaks are "\\n\\n", which is not the value of "token".
+    harmless = json.dumps({"summary": "Remaining work on the auth token:\n\nNext, add the route."})
+    R.assert_no_secrets_json(harmless)
+    with pytest.raises(SecretLeakError):
+        R.assert_no_secrets_json(json.dumps({"a": [{"b": "token:\nhunter2hunter2"}]}))

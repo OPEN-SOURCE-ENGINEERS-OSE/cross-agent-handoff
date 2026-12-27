@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vitest";
-import type { AuditEvent, HandoffStatus, HandoffSummary } from "./api";
-import { actionLabel, agentActivity, bucketOf, countByBucket, timeAgo, usageTone, windowLabel } from "./format";
+import type { Approval, AuditEvent, FileChange, HandoffStatus, HandoffSummary } from "./api";
+import {
+  actionLabel,
+  agentActivity,
+  bucketOf,
+  changeLabel,
+  countByBucket,
+  lastInstructions,
+  taskText,
+  timeAgo,
+  usageTone,
+  windowLabel,
+} from "./format";
 import { buildTimeline } from "./timeline";
 
 let nextId = 1;
@@ -85,6 +96,15 @@ describe("buildTimeline", () => {
     expect(states(t)).toEqual(["done", "done", "done", "current", "pending", "pending", "pending"]);
   });
 
+  it("starts a fresh attempt when a failed handoff gets a new checkpoint", () => {
+    const saved = { ...ev("status_change", "PENDING_APPROVAL", { revision: 2 }), from_status: "FAILED" as const };
+    const events = [...base(), ev("approved", "APPROVED"), ev("dispatched", "DISPATCHED"), ev("failed", "FAILED"), saved];
+    const t = buildTimeline(summary("PENDING_APPROVAL", { destination_agent: null, checkpoint_revision: 2 }), events);
+    expect(states(t)).toEqual(["done", "done", "done", "current", "pending", "pending", "pending"]);
+    expect(t[3].detail).toBe("waiting for your review");
+    expect(t[1].at).toBe(saved.at);
+  });
+
   it("reports failed delivery attempts", () => {
     const events = [...base(), ev("approved", "APPROVED"), ev("delivery_error", null, { error: "disk full" })];
     const t = buildTimeline(summary("APPROVED"), events);
@@ -122,6 +142,26 @@ describe("format helpers", () => {
     expect(a.session).toBe("cx1");
     expect(a.lastActivity).toBe("2026-12-16T13:00:00Z");
     expect(agentActivity("claude-code", rows).active).toBeUndefined();
+  });
+});
+
+describe("review helpers", () => {
+  const file = (over: Partial<FileChange>): FileChange => ({ path: "a.py", change_type: "modified", provenance: "verified", sensitive: false, ...over });
+  const approval = (decision: Approval["decision"], note: string | null) => ({ decision, note }) as Approval;
+
+  it("does not call a contradicted claim a modification", () => {
+    expect(changeLabel(file({}))).toBe("modified");
+    expect(changeLabel(file({ provenance: "contradicted" }))).toBe("no change");
+  });
+
+  it("shows task notes", () => {
+    expect(taskText({ description: "Fix test", notes: "only on CI" })).toBe("Fix test (only on CI)");
+    expect(taskText({ description: "Fix test", notes: null })).toBe("Fix test");
+  });
+
+  it("offers the instructions of the last approval again", () => {
+    expect(lastInstructions([approval("approved", "first"), approval("approved", "second"), approval("rejected", "no")])).toBe("second");
+    expect(lastInstructions([])).toBe("");
   });
 });
 

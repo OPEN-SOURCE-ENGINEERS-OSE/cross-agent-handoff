@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -91,10 +92,21 @@ class MonitorPolicy:
         path = home / "config.json"
         try:
             data = json.loads(path.read_text(encoding="utf-8")).get("monitoring", {})
+            items = data.items()
         except (FileNotFoundError, ValueError, AttributeError):
             return cls()
-        known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
-        return cls(**known)
+        policy = cls()
+        for name, value in items:
+            # A value of the wrong type (such as "80" in quotes) keeps the
+            # default. Used as it is, it would fail inside the hooks, which
+            # swallow errors, so monitoring would stop without a word.
+            if name == "warn_at_percent":
+                ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            else:
+                ok = name in cls.__dataclass_fields__ and isinstance(value, bool)
+            if ok:
+                setattr(policy, name, value)
+        return policy
 
     def auto_checkpoint(self, signal: UsageSignal) -> bool:
         return {
@@ -249,10 +261,12 @@ def _window_label(window: str) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def input_from_package(pkg: HandoffPackage) -> CheckpointInput:
+def input_from_package(pkg: HandoffPackage, changed_now: Collection[str] = ()) -> CheckpointInput:
     """Rebuild the agent's input from a stored package (used to refresh the
-    workspace snapshot of an existing checkpoint)."""
-    files = [c.path for c in pkg.workspace.changes if c.provenance.value != "verified"]
+    workspace snapshot of an existing checkpoint). ``changed_now``: the files
+    git shows as changed today. Those the package already lists count as
+    claimed, or the refresh would say the agent never mentioned them."""
+    files = [c.path for c in pkg.workspace.changes if c.provenance.value != "verified" or c.path in changed_now]
     return CheckpointInput(
         objective=pkg.task.objective,
         original_instructions=pkg.task.original_instructions,

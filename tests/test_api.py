@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
 from agent_handoff.api import create_app
+from agent_handoff.models import CheckpointInput
 from agent_handoff.service import HandoffConfig
 
 TOKEN = "t" * 32
@@ -173,3 +176,34 @@ def test_hint_when_ui_not_built(repo, tmp_path):
     with TestClient(app) as c:
         assert "npm run build" in c.get("/").text
     app.state.service.close()
+
+
+def test_changes_requested_by_other_websites_are_refused(client, repo):
+    """Any page open in the developer's browser can send requests to localhost."""
+    body = json.dumps({"source_agent": "codex", "input": {"objective": "planted", "next_steps": ["x"]}})
+    as_json = {"Content-Type": "application/json"}
+    for origin in ("https://evil.example", "null", "http://["):
+        for headers in ({"Origin": origin, **as_json}, {"Origin": origin}):  # a browser can also leave out the type
+            assert client.post("/api/handoffs", content=body, headers=headers).status_code == 403
+    assert client.get("/api/handoffs").json() == []
+
+    # The web UI, the Vite dev server, and agents or scripts (no Origin) still work.
+    for headers in ({"Origin": "http://127.0.0.1:8765"}, {"Origin": "http://localhost:5173"}, {}):
+        assert client.post("/api/handoffs", content=body, headers=headers | as_json).status_code == 201
+
+
+def test_token_with_non_ascii_characters_is_just_wrong(client):
+    assert client.get("/api/auth/check", headers={"X-Approval-Token": "café".encode("latin-1") * 6}).status_code == 401
+
+
+def test_detail_shows_the_revision_that_would_be_approved(client, repo):
+    h = _create(client, repo)
+    auth = {"X-Approval-Token": TOKEN}
+    url = f"/api/handoffs/{h['handoff_id']}"
+    client.post(f"{url}/approve", json={"destination_agent": "codex", "reviewed_revision": 1}, headers=auth)
+    client.post(f"{url}/fail", json={"reason": "x"}, headers=auth)
+    data = CheckpointInput(objective="Second plan", next_steps=["step"])
+    client.app.state.service.recheckpoint(h["handoff_id"], data, actor="agent:claude-code")
+    detail = client.get(url).json()
+    assert detail["summary"]["checkpoint_revision"] == detail["package"]["checkpoint_revision"] == 2
+    assert detail["package"]["task"]["objective"] == "Second plan"

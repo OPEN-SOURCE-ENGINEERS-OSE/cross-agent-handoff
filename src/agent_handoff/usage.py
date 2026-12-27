@@ -37,6 +37,7 @@ from .service import HandoffService
 from .state import HandoffStatus
 
 ACTOR = "system:usage-monitor"
+AUTO_CHECKPOINT = "AUTO_CHECKPOINT"  # finding on checkpoints written by the system, not the agent
 REUSE_PENDING_WITHIN = timedelta(hours=6)
 MAX_CONTEXT_CHARS = 4000
 
@@ -107,13 +108,13 @@ class UsageMonitor:
             message=f"{event.summary} (source: {event.source}, {event.reliability.value.replace('_', ' ')})",
         )
         existing = self._reusable_pending(event.agent, event.session_id)
-        if existing:
+        if existing and not self._is_automatic(existing):
             # The agent already saved its own checkpoint (e.g. after the
             # reminder): keep its words, refresh the workspace state.
             pkg = self.svc.get_package(existing.handoff_id)
             s = self.svc.recheckpoint(
                 existing.handoff_id,
-                input_from_package(pkg),
+                input_from_package(pkg, {c.path for c in self.svc.inspector.changes()}),
                 actor=ACTOR,
                 trigger=trigger,
                 extra_findings=[finding],
@@ -123,20 +124,25 @@ class UsageMonitor:
         with self.svc.store.tx() as c:
             ctx = self.svc.store.get_session_context(c, self.svc.project_id, event.agent, event.session_id)
         source = resolve_agent(event.agent, event.session_id)
+        data = automatic_input(source, event, ctx)
         auto = Finding(
-            code="AUTO_CHECKPOINT",
+            code=AUTO_CHECKPOINT,
             severity="warning",
             message=f"Written by the handoff system because {event.agent} could not write its own summary. "
             "Progress and remaining work are inferred from git and the session's prompts; review carefully.",
         )
-        s = self.svc.create_handoff(
-            automatic_input(source, event, ctx),
-            source,
-            trigger,
-            actor=ACTOR,
-            extra_findings=[auto, finding],
-        )
+        if existing:
+            # An earlier automatic checkpoint of this session: write it again
+            # from the session's latest prompt and message.
+            s = self.svc.recheckpoint(
+                existing.handoff_id, data, actor=ACTOR, trigger=trigger, extra_findings=[auto, finding]
+            )
+            return "refreshed_checkpoint", s.handoff_id
+        s = self.svc.create_handoff(data, source, trigger, actor=ACTOR, extra_findings=[auto, finding])
         return "auto_checkpoint", s.handoff_id
+
+    def _is_automatic(self, handoff: HandoffSummary) -> bool:
+        return any(f.code == AUTO_CHECKPOINT for f in self.svc.get_package(handoff.handoff_id).validation)
 
     def _reusable_pending(self, agent: str, session_id: str | None) -> HandoffSummary | None:
         pending = [
@@ -148,8 +154,11 @@ class UsageMonitor:
                 return same[0]
         # MCP/CLI checkpoints may carry a different session id than hooks do;
         # a recent pending checkpoint from the same agent is the same task.
+        # Automatic ones get their session id from the hooks, so a different
+        # id there is another session: usage limits stop all of them at once,
+        # and each needs its own checkpoint.
         recent = [h for h in pending if self.svc.now() - h.created_at <= REUSE_PENDING_WITHIN]
-        return recent[0] if recent else None
+        return next((h for h in recent if not session_id or not self._is_automatic(h)), None)
 
     # ------------------------------------------------------------------ #
     # Session context (prompts, last agent message)
@@ -157,14 +166,14 @@ class UsageMonitor:
     def record_prompt(self, agent: str, session_id: str, prompt: str) -> None:
         if not prompt.strip():
             return
-        text = self.svc.redactor.redact(prompt[:MAX_CONTEXT_CHARS]).text
+        text = self.svc.redactor.redact(prompt).text[:MAX_CONTEXT_CHARS]  # redact first: half a key matches no pattern
         with self.svc.store.tx() as c:
             self.svc.store.update_session_context(c, self.svc.project_id, agent, session_id, last_prompt=text)
 
     def record_agent_message(self, agent: str, session_id: str, message: str) -> None:
         if not message.strip():
             return
-        text = self.svc.redactor.redact(message[-MAX_CONTEXT_CHARS:]).text
+        text = self.svc.redactor.redact(message).text[-MAX_CONTEXT_CHARS:]
         with self.svc.store.tx() as c:
             self.svc.store.update_session_context(c, self.svc.project_id, agent, session_id, last_agent_message=text)
 

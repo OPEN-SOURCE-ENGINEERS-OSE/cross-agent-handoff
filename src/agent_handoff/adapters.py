@@ -22,6 +22,9 @@ explicitly asks via ``handoff launch --execute``.
 
 from __future__ import annotations
 
+import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -133,13 +136,16 @@ class BaseAgentAdapter(ABC):
         return False
 
     def resume_prompt(self, handoff_id: str) -> str:
+        """What to tell the agent. No backticks, quotes or ``$``: developers
+        paste this into terminals, where a shell would run or drop those
+        parts (backticks made bash acknowledge the handoff by itself)."""
         return (
             f"A coding task was handed off to you (handoff {handoff_id}) and approved by the developer. "
-            f"Load it by calling the `handoff_resume` MCP tool with handoff_id=\"{handoff_id}\", or by running "
-            f"`handoff resume {handoff_id} --agent {self.agent}`. "
+            f"Load it by calling the handoff_resume MCP tool with handoff_id {handoff_id}, or by running "
+            f"handoff resume {handoff_id} --agent {self.agent} in the project directory. "
             "Read the briefing and the workspace drift report, then inspect the actual files to confirm the "
             "described progress before changing anything. Do not redo completed work. "
-            "Call `handoff_start` when you begin and `handoff_complete` with a summary when you finish. "
+            "Call handoff_start when you begin and handoff_complete with a summary when you finish. "
             "Report any conflict between the checkpoint and the code to the developer."
         )
 
@@ -193,7 +199,7 @@ class ClaudeCodeAdapter(BaseAgentAdapter):
                     "PreToolUse": [
                         {
                             "matcher": "Edit|Write|MultiEdit|NotebookEdit",
-                            "hooks": [{"type": "command", "command": _shell_join([*server_argv[:-3], "guard", "--agent", self.agent])}],
+                            "hooks": [{"type": "command", "command": shell_join([*server_argv[:-3], "guard", "--agent", self.agent])}],
                         }
                     ]
                 }
@@ -219,11 +225,11 @@ class ClaudeCodeAdapter(BaseAgentAdapter):
         base = server_argv[:-3]  # [handoff..., --project, root]
 
         def hook(event: str) -> list[dict]:
-            return [{"hooks": [{"type": "command", "command": _shell_join([*base, "hook", self.agent, event])}]}]
+            return [{"hooks": [{"type": "command", "command": shell_join([*base, "hook", self.agent, event])}]}]
 
         cfg = {
             "hooks": {"StopFailure": hook("StopFailure"), "UserPromptSubmit": hook("UserPromptSubmit"), "Stop": hook("Stop")},
-            "statusLine": {"type": "command", "command": _shell_join([*base, "statusline"])},
+            "statusLine": {"type": "command", "command": shell_join([*base, "statusline"])},
         }
         return (
             "# .claude/settings.local.json: usage monitoring\n"
@@ -243,6 +249,14 @@ class CodexAdapter(BaseAgentAdapter):
     supports_mcp = True
     supports_edit_guard = True
     usage_capabilities = (Capability.ERROR_EVENTS,)
+
+    def is_current(self, environ: Mapping[str, str]) -> bool:
+        return self.current_session(environ) is not None
+
+    def current_session(self, environ: Mapping[str, str]) -> str | None:
+        # Codex sets this for the commands it runs (not for MCP servers), so
+        # that scripts can recognize the thread they run in.
+        return environ.get("CODEX_THREAD_ID") or None
 
     def headless_command(self, handoff_id: str) -> list[str] | None:
         exe = self.find_executable() or "codex"
@@ -265,7 +279,7 @@ class CodexAdapter(BaseAgentAdapter):
                     "PreToolUse": [
                         {
                             "matcher": "apply_patch|Edit|Write",
-                            "hooks": [{"type": "command", "command": _shell_join([*server_argv[:-3], "guard", "--agent", self.agent])}],
+                            "hooks": [{"type": "command", "command": shell_join([*server_argv[:-3], "guard", "--agent", self.agent])}],
                         }
                     ]
                 },
@@ -279,7 +293,7 @@ class CodexAdapter(BaseAgentAdapter):
             ],
             monitor_snippet=self._hooks_snippet(
                 "usage monitoring (failed requests, interrupts, prompt and last message)",
-                {ev: [{"hooks": [{"type": "command", "command": _shell_join([*server_argv[:-3], "hook", self.agent, ev])}]}]
+                {ev: [{"hooks": [{"type": "command", "command": shell_join([*server_argv[:-3], "hook", self.agent, ev])}]}]
                  for ev in ("PostModelRequest", "Interrupt", "UserPromptSubmit", "Stop")},
             ),
         )
@@ -342,5 +356,15 @@ def _toml_str(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _shell_join(argv: list[str]) -> str:
-    return " ".join(f'"{a}"' if (" " in a or "\\" in a) else a for a in argv)
+def shell_join(argv: list[str]) -> str:
+    """One command line, for hook settings and for the developer to paste."""
+    if os.name != "nt":
+        return shlex.join(argv)
+
+    def quote(arg: str) -> str:
+        if arg and not re.search(r"[^\w@%+=:,./-]", arg):
+            return arg
+        # Backslashes in front of a quote are doubled, also of the closing one.
+        return '"' + re.sub(r'(\\*)("|\Z)', lambda m: m[1] * 2 + ('\\"' if m[2] else ""), arg) + '"'
+
+    return " ".join(quote(a) for a in argv)

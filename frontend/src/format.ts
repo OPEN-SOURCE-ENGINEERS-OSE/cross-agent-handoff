@@ -1,4 +1,4 @@
-import type { HandoffStatus, HandoffSummary } from "./api";
+import type { Approval, FileChange, HandoffStatus, HandoffSummary, TaskItem } from "./api";
 
 export const shortId = (id: string) => id.slice(0, 8);
 
@@ -52,6 +52,16 @@ export const STATUS_TONE: Record<HandoffStatus, "neutral" | "attention" | "info"
 };
 
 export const statusLabel = (s: HandoffStatus) => s.replace(/_/g, " ").toLowerCase();
+
+/** The change to show for a file. A contradicted claim has none: "modified" would read as if git had seen one. */
+export const changeLabel = (c: FileChange) => (c.provenance === "contradicted" ? "no change" : c.change_type);
+
+/** A task with its notes: the next agent gets both, so the reviewer sees both. */
+export const taskText = (t: TaskItem) => (t.notes ? `${t.description} (${t.notes})` : t.description);
+
+/** Instructions given with the most recent approval, offered again when a handoff needs a new one. */
+export const lastInstructions = (approvals: Approval[]) =>
+  [...approvals].reverse().find((a) => a.decision === "approved")?.note ?? "";
 
 /** Per-agent activity derived from handoffs: current session/task and last activity. */
 export function agentActivity(agent: string, rows: HandoffSummary[]) {

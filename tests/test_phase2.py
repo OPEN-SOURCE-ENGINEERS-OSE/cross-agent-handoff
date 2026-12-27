@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import subprocess
+import sys
 from datetime import timedelta
 
 import pytest
@@ -20,6 +22,7 @@ from agent_handoff.adapters import (
     MailboxOnlyAdapter,
     get_adapter,
     register_adapter,
+    shell_join,
     unregister_adapter,
 )
 from agent_handoff.agents import detect_current_agent, resolve_agent
@@ -50,7 +53,9 @@ def test_detect_when_not_installed(monkeypatch):
     monkeypatch.setattr(adapters_mod.shutil, "which", lambda _: None)
     st = CodexAdapter().detect()
     assert not st.installed and st.version is None
-    assert set(st.capabilities) == {Capability.MAILBOX, Capability.MCP, Capability.EDIT_GUARD, Capability.ERROR_EVENTS}
+    assert set(st.capabilities) == {
+        Capability.MAILBOX, Capability.MCP, Capability.EDIT_GUARD, Capability.ERROR_EVENTS, Capability.SESSION_DETECTION,
+    }  # fmt: skip
     assert any("not found on PATH" in n for n in st.notes)
 
 
@@ -89,8 +94,29 @@ def test_setup_instructions():
     assert "PreToolUse" in cl.guard_snippet and "guard --agent claude-code" in cl.guard_snippet
 
 
+def test_commands_survive_the_shell(monkeypatch):
+    """Hook commands contain the project path, which can hold any character."""
+    args = ["plain", "with space", "R&D", "it's", "(new)", 'say "hi"', "$HOME", "`x`", "back\\slash", ""]
+    if os.name != "nt":
+        code = "import json, sys; print(json.dumps(sys.argv[1:]))"
+        out = subprocess.run(["sh", "-c", shell_join([sys.executable, "-c", code, *args])], capture_output=True, text=True, check=True)
+        assert json.loads(out.stdout) == args
+    with monkeypatch.context() as m:
+        m.setattr(adapters_mod.os, "name", "nt")
+        line = shell_join(["handoff", "--project", r"D:\Open Source\R&D", "D:\\", 'say "hi"', "guard"])
+    assert line == r'''handoff --project "D:\Open Source\R&D" "D:\\" "say \"hi\"" guard'''
+
+
+def test_resume_prompt_is_safe_to_paste():
+    # Backticks, quotes and $ mean something in one shell or another.
+    for adapter in (ClaudeCodeAdapter(), CodexAdapter()):
+        assert not set("`\"'$\\!") & set(adapter.resume_prompt("abc123"))
+
+
 def test_detect_current_agent():
     assert detect_current_agent({"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s1"}).session_id == "s1"
+    codex = detect_current_agent({"CODEX_THREAD_ID": "t1"})
+    assert (codex.agent, codex.session_id) == ("codex", "t1")
     assert detect_current_agent({}) is None
 
 
@@ -249,6 +275,9 @@ def test_mcp_tools_end_to_end(svc, work_in_progress):
     other = HandoffTools(svc, "codex", session_id="codex-mcp-2")  # a second Codex window
     with pytest.raises(DuplicateAcknowledgment):
         other.resume(hid)
+    # Without an id: the owner gets its briefing again, the other window is told who has it.
+    assert "Before you change anything" in dest.resume()
+    assert "another codex session (codex-mcp-1)" in other.resume()
 
     assert "IN_PROGRESS" in dest.start(hid)
     assert "COMPLETED" in dest.complete(hid, "refill implemented")

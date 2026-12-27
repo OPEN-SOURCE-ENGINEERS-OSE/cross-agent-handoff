@@ -14,8 +14,10 @@ import argparse
 import getpass
 import json
 import os
+import re
 import subprocess
 import sys
+import textwrap
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -23,17 +25,21 @@ from typing import Callable
 
 from pydantic import ValidationError
 
-from .adapters import all_adapters, default_server_argv, get_adapter
+from .adapters import all_adapters, default_server_argv, get_adapter, shell_join
 from .agents import UnknownAgent, detect_current_agent, known_agents, resolve_agent, running_inside_agent
-from .models import CheckpointInput, HandoffPackage, HandoffSummary, HandoffTrigger
+from .models import CheckpointInput, HandoffPackage, HandoffSummary, HandoffTrigger, Provenance
 from .security import SecretLeakError
-from .service import HandoffConfig, HandoffError, HandoffService, load_checkpoint_input
+from .service import GitError, HandoffConfig, HandoffError, HandoffService, load_checkpoint_input
 from .state import HandoffStatus, InvalidTransition
 from .storage import ConcurrentModification, NotFound, ProjectBusy
 
 # Indirection points so tests can simulate a terminal.
 is_interactive: Callable[[], bool] = lambda: sys.stdin.isatty() and sys.stdout.isatty()  # noqa: E731
 prompt: Callable[[str], str] = input
+
+# Agents write most of what a review shows. Escape sequences and carriage
+# returns in it could hide or overwrite lines on the developer's terminal.
+_TERMINAL_CODES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 TEMPLATE = {
     "objective": "Add rate limiting to the public API",
@@ -58,7 +64,11 @@ TEMPLATE = {
 }
 
 
-def _developer() -> str:
+def _actor() -> str:
+    """Who runs this command, for the audit log."""
+    agent = detect_current_agent()
+    if agent:
+        return f"agent:{agent.agent}"
     try:
         return f"developer:{getpass.getuser()}"
     except Exception:
@@ -73,6 +83,10 @@ def _id(svc: HandoffService, ref: str) -> str:
     return svc.resolve_id(ref)
 
 
+def _with_note(text: str, note: str | None) -> str:
+    return f"{text} ({note})" if note else text
+
+
 def _fmt_summary(s: HandoffSummary) -> str:
     dest = s.destination_agent.agent if s.destination_agent else "-"
     return (
@@ -82,9 +96,14 @@ def _fmt_summary(s: HandoffSummary) -> str:
 
 
 def _print_review(pkg: HandoffPackage, s: HandoffSummary) -> None:
-    p = print
+    """Everything the next agent will be told: this is what gets approved."""
+
+    def p(text: str) -> None:
+        print(_TERMINAL_CODES.sub("", text))
+
     p(f"Handoff     {s.handoff_id}")
-    p(f"Status      {s.status.value}   (revision {s.checkpoint_revision})")
+    latest = "" if pkg.checkpoint_revision == s.checkpoint_revision else f" of {s.checkpoint_revision}"
+    p(f"Status      {s.status.value}   (revision {pkg.checkpoint_revision}{latest})")
     p(f"Trigger     {pkg.trigger.value}")
     p(f"Source      {pkg.source_agent.agent} ({pkg.source_agent.provider})")
     if pkg.destination_agent:
@@ -95,34 +114,49 @@ def _print_review(pkg: HandoffPackage, s: HandoffSummary) -> None:
     p(f"Objective:  {pkg.task.objective}")
     if pkg.task.summary:
         p(f"Summary:    {pkg.task.summary}")
+    if pkg.task.original_instructions:
+        p("Original instructions:")
+        p(textwrap.indent(pkg.task.original_instructions, "  "))
     p("")
     p("Completed:")
     for t in pkg.progress.completed_tasks or []:
-        p(f"  [x] {t.description}")
+        p(f"  [x] {_with_note(t.description, t.notes)}")
     if pkg.progress.current_task:
-        p(f"  [~] {pkg.progress.current_task.description}  (in progress)")
+        t = pkg.progress.current_task
+        p(f"  [~] {_with_note(t.description, t.notes)}  (in progress)")
     p("Pending:")
     for t in pkg.progress.pending_tasks:
-        p(f"  [ ] {t.description}")
+        p(f"  [ ] {_with_note(t.description, t.notes)}")
     p("")
     ws = pkg.workspace
     p(f"Workspace:  {ws.working_directory}  branch={ws.git_branch}  head={(ws.head_commit or '-')[:10]}")
     for c in ws.changes:
-        flag = "" if c.provenance.value == "verified" else f"  <{c.provenance.value}>"
+        flag = "" if c.provenance == Provenance.VERIFIED else f"  <{c.provenance_label}>"
         sens = "  <sensitive: content withheld>" if c.sensitive else ""
-        p(f"  {c.change_type:<10} {c.path}{flag}{sens}")
+        p(f"  {c.change_label:<10} {c.path}{flag}{sens}")
     if pkg.decisions:
         p("Decisions:")
         for d in pkg.decisions:
-            p(f"  - {d.summary}")
+            p(f"  - {_with_note(d.summary, d.rationale)}")
+    if pkg.constraints:
+        p("Constraints:")
+        for c in pkg.constraints:
+            p(f"  - {c}")
+    if pkg.dependencies:
+        p("Dependencies:")
+        for d in pkg.dependencies:
+            p(f"  - {d}")
     if pkg.known_issues:
         p("Known issues:")
         for i in pkg.known_issues:
-            p(f"  - {i.description}")
+            tried = f"tried: {'; '.join(i.attempted_fixes)}" if i.attempted_fixes else None
+            p(f"  - {'[resolved] ' if i.resolved else ''}{_with_note(i.description, tried)}")
+            if i.error_excerpt:
+                p(textwrap.indent(i.error_excerpt, "      "))
     if pkg.test_results:
         p("Tests:")
         for t in pkg.test_results:
-            p(f"  - {t.command}: {t.outcome} ({t.source})")
+            p(f"  - {t.command}: {t.outcome} ({t.source})" + (f": {t.summary}" if t.summary else ""))
     p("Next steps:")
     for n in pkg.next_steps:
         p(f"  - {n}")
@@ -159,8 +193,17 @@ def cmd_schema(args: argparse.Namespace) -> int:
 
 def _read_input(args: argparse.Namespace) -> CheckpointInput:
     if args.from_file:
-        text = sys.stdin.read() if args.from_file == "-" else Path(args.from_file).read_text(encoding="utf-8")
-        return load_checkpoint_input(text)
+        # Bytes, not text: `handoff template > progress.json` in Windows
+        # PowerShell writes UTF-16, and some editors add a UTF-8 BOM. The JSON
+        # parser recognizes all of these.
+        if args.from_file == "-":
+            raw = getattr(sys.stdin, "buffer", sys.stdin).read()
+        else:
+            raw = Path(args.from_file).read_bytes()
+        try:
+            return load_checkpoint_input(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise HandoffError(f"{'stdin' if args.from_file == '-' else args.from_file} is not valid JSON: {e}") from e
     if not args.objective:
         raise HandoffError("provide --from FILE (see `handoff template`) or at least --objective")
     return CheckpointInput(
@@ -187,7 +230,7 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
         data,
         _source_agent(args),
         HandoffTrigger(args.trigger),
-        actor=f"agent:{args.agent}" if args.agent else _developer(),
+        actor=f"agent:{args.agent}" if args.agent else _actor(),
         idempotency_key=args.idempotency_key,
         test_command=args.test_command,
         ttl=timedelta(hours=args.ttl_hours) if args.ttl_hours else None,
@@ -205,7 +248,7 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
 
 def cmd_recheckpoint(args: argparse.Namespace) -> int:
     svc = _service(args)
-    s = svc.recheckpoint(_id(svc, args.id), _read_input(args), actor=_developer(), test_command=args.test_command)
+    s = svc.recheckpoint(_id(svc, args.id), _read_input(args), actor=_actor(), test_command=args.test_command)
     print(f"Handoff {s.handoff_id[:12]} now at revision {s.checkpoint_revision}; status {s.status.value}.")
     return 0
 
@@ -270,13 +313,17 @@ def cmd_approve(args: argparse.Namespace) -> int:
     print(f"Destination: {dest.agent} ({dest.provider})")
     if instructions:
         print(f"Your instructions: {instructions}")
-    answer = prompt(f"Type '{hid[:8]}' to approve this handoff (anything else aborts): ").strip()
+    try:
+        answer = prompt(f"Type '{hid[:8]}' to approve this handoff (anything else aborts): ").strip()
+    except (EOFError, KeyboardInterrupt):  # Ctrl-D, Ctrl-C
+        print("")
+        answer = ""
     if answer != hid[:8]:
         print("Not approved. Nothing was sent.")
         return 1
     svc.approve(
         hid,
-        actor=_developer(),
+        actor=_actor(),
         destination=dest,
         continuation_instructions=instructions,
         reviewed_revision=summary.checkpoint_revision,
@@ -285,7 +332,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
     if args.no_dispatch:
         print(f"Deliver later with: handoff dispatch {hid[:12]}")
         return 0
-    path = svc.dispatch(hid, actor=_developer())
+    path = svc.dispatch(hid, actor=_actor())
     print(f"Delivered to {dest.agent}'s mailbox: {path}")
     _print_next_steps(svc, hid, dest.agent)
     return 0
@@ -294,21 +341,21 @@ def cmd_approve(args: argparse.Namespace) -> int:
 def cmd_dispatch(args: argparse.Namespace) -> int:
     svc = _service(args)
     hid = _id(svc, args.id)
-    path = svc.dispatch(hid, actor=_developer())
+    path = svc.dispatch(hid, actor=_actor())
     print(f"Delivered: {path}")
     return 0
 
 
 def cmd_reject(args: argparse.Namespace) -> int:
     svc = _service(args)
-    s = svc.reject(_id(svc, args.id), actor=_developer(), reason=args.reason)
+    s = svc.reject(_id(svc, args.id), actor=_actor(), reason=args.reason)
     print(f"Handoff {s.handoff_id[:12]} rejected.")
     return 0
 
 
 def cmd_cancel(args: argparse.Namespace) -> int:
     svc = _service(args)
-    s = svc.cancel(_id(svc, args.id), actor=_developer(), reason=args.reason)
+    s = svc.cancel(_id(svc, args.id), actor=_actor(), reason=args.reason)
     print(f"Handoff {s.handoff_id[:12]} cancelled.")
     return 0
 
@@ -323,13 +370,27 @@ def cmd_inbox(args: argparse.Namespace) -> int:
     return 0
 
 
+def _known_session(args: argparse.Namespace) -> str | None:
+    # Ask the named agent's adapter: one agent may have started the other.
+    adapter = get_adapter(args.agent)
+    detected = adapter.current_session(os.environ) if adapter else None
+    return args.session or detected or os.environ.get("AGENT_HANDOFF_SESSION") or None
+
+
 def _session(args: argparse.Namespace) -> str:
-    if args.session:
-        return args.session
-    detected = detect_current_agent()
-    if detected and detected.agent == args.agent and detected.session_id:
-        return detected.session_id
-    return os.environ.get("AGENT_HANDOFF_SESSION") or uuid.uuid4().hex[:12]
+    return _known_session(args) or uuid.uuid4().hex[:12]
+
+
+def _print_nothing_to_resume(svc: HandoffService, agent: str) -> None:
+    print(f"No dispatched handoffs waiting for {agent}.")
+    if agent not in known_agents():
+        print(f"'{agent}' is not a known agent. Known agents: {', '.join(sorted(known_agents()))}")
+    for s in svc.inbox(agent):  # already picked up
+        owner = (s.acknowledged_by or {}).get("session_id")
+        print(
+            f"Handoff {s.handoff_id[:12]} is {s.status.value} in session {owner}. If that is your session, "
+            f"continue with --session {owner}. If not, leave it to that session and tell the developer."
+        )
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
@@ -337,9 +398,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if args.id:
         hid = _id(svc, args.id)
     else:
-        waiting = [s for s in svc.inbox(args.agent) if s.status == HandoffStatus.DISPATCHED]
+        waiting = svc.resumable(args.agent, _known_session(args))
         if not waiting:
-            print(f"No dispatched handoffs waiting for {args.agent}.")
+            _print_nothing_to_resume(svc, args.agent)
             return 1
         if len(waiting) > 1:
             print("Several handoffs are waiting; pass one id:")
@@ -426,7 +487,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
     print(f"Connecting {adapter.display_name} to this project. Nothing is changed for you; run or paste these yourself.\n")
     if setup.mcp_command:
         print("1. Register the handoff MCP server:")
-        print("   " + subprocess.list2cmdline(setup.mcp_command))
+        print("   " + shell_join(setup.mcp_command))
         print("")
     if setup.mcp_config_snippet:
         print("   ...or add it to the config file directly:")
@@ -561,7 +622,9 @@ def cmd_statusline(args: argparse.Namespace) -> int:
     wrapped = ""
     if args.wrap:
         try:
-            r = subprocess.run(args.wrap, shell=True, input=raw, capture_output=True, text=True, timeout=10)
+            r = subprocess.run(
+                args.wrap, shell=True, input=raw, capture_output=True, encoding="utf-8", errors="replace", timeout=10
+            )
             wrapped = r.stdout.rstrip("\n")
         except Exception:  # noqa: BLE001
             wrapped = ""
@@ -615,7 +678,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     if not st["locked"]:
         print("No agent currently owns this project.")
     else:
-        print(f"Owned by {st['agent']} via handoff {st['handoff_id'][:12]} ({st['status']}), since {st['acquired_at']}")
+        session = f", session {st['session_id']}" if st["session_id"] else ""
+        print(f"Owned by {st['agent']} via handoff {st['handoff_id'][:12]} ({st['status']}{session}), since {st['acquired_at']}")
     return 0
 
 
@@ -626,18 +690,18 @@ def cmd_launch(args: argparse.Namespace) -> int:
     cmd = svc.launch_command(hid, extra)
     if not args.execute:
         print("Headless command (not run; add --execute to run it here):")
-        print("  " + subprocess.list2cmdline(cmd))
+        print("  " + shell_join(cmd))
         return 0
     if _refuse_unless_developer("launch an agent"):
         return 3
-    code = svc.launch(hid, actor=_developer(), extra_args=extra)
+    code = svc.launch(hid, actor=_actor(), extra_args=extra)
     print(f"\n{cmd[0]} exited with code {code}. Check progress with: handoff show {hid[:12]}")
     return code
 
 
 def cmd_reopen(args: argparse.Namespace) -> int:
     svc = _service(args)
-    s = svc.reopen(_id(svc, args.id), actor=_developer())
+    s = svc.reopen(_id(svc, args.id), actor=_actor())
     print(f"Handoff {s.handoff_id[:12]} is back in {s.status.value}. Approve it again, to the same or another agent:")
     print(f"  handoff approve {s.handoff_id[:12]} --to <agent>")
     return 0
@@ -645,7 +709,7 @@ def cmd_reopen(args: argparse.Namespace) -> int:
 
 def cmd_fail(args: argparse.Namespace) -> int:
     svc = _service(args)
-    s = svc.fail(_id(svc, args.id), actor=_developer(), reason=args.reason)
+    s = svc.fail(_id(svc, args.id), actor=_actor(), reason=args.reason)
     print(f"Handoff {s.handoff_id[:12]} marked FAILED; the project lock is released. Use `handoff reopen` to retry.")
     return 0
 
@@ -689,6 +753,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    if running_inside_agent():
+        print(
+            "Refusing to start the server from inside an agent: it prints the approval token, and with that an agent\n"
+            "could approve its own handoff. Run `handoff serve` yourself, in your own terminal.",
+            file=sys.stderr,
+        )
+        return 3
     import secrets
 
     import uvicorn
@@ -711,6 +782,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- #
+
+
+def _positive_hours(text: str) -> float:
+    try:
+        hours = float(text)
+    except ValueError:
+        hours = 0
+    if not hours > 0:
+        raise argparse.ArgumentTypeError(f"'{text}' is not a number of hours greater than 0")
+    return hours
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -737,7 +818,7 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--session", help="source agent session id")
     cp.add_argument("--trigger", default="manual", choices=[t.value for t in HandoffTrigger])
     cp.add_argument("--idempotency-key")
-    cp.add_argument("--ttl-hours", type=float)
+    cp.add_argument("--ttl-hours", type=_positive_hours, help="expire if nobody picks it up within this time (default 72)")
     add_input(cp)
     cp.set_defaults(fn=cmd_checkpoint)
 
@@ -747,7 +828,7 @@ def build_parser() -> argparse.ArgumentParser:
     rp.set_defaults(fn=cmd_recheckpoint)
 
     lp = sub.add_parser("list", help="list handoffs")
-    lp.add_argument("--status", action="append")
+    lp.add_argument("--status", action="append", type=str.upper, choices=[str(s) for s in HandoffStatus], metavar="STATUS")
     lp.add_argument("--all", action="store_true", help="all projects in this store")
     lp.set_defaults(fn=cmd_list)
 
@@ -873,7 +954,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):  # agents send hook payloads as UTF-8, also on Windows
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
         except (AttributeError, ValueError):
@@ -900,8 +981,12 @@ def main(argv: list[str] | None = None) -> int:
         SecretLeakError,
         ValidationError,
         json.JSONDecodeError,
+        GitError,
     ) as e:
         print(f"error: {e}", file=sys.stderr)
+        return 2
+    except OSError as e:  # e.g. a file named on the command line doesn't exist
+        print(f"error: {e.strerror or e}{f': {e.filename}' if e.filename else ''}", file=sys.stderr)
         return 2
 
 

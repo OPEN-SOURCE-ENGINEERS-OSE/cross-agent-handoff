@@ -20,6 +20,13 @@ GIT_ENV = {
 
 
 @pytest.fixture(autouse=True)
+def _no_surrounding_agent(monkeypatch):
+    """The test runner itself may run inside a coding agent."""
+    for name in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "AGENT_HANDOFF_SESSION"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolated_postgres(monkeypatch):
     """With AGENT_HANDOFF_TEST_POSTGRES_URL set (an admin URL, e.g. in CI),
     every test gets its own fresh PostgreSQL database instead of a SQLite

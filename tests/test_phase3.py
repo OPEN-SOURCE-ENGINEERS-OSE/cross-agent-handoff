@@ -5,7 +5,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -338,3 +342,104 @@ def test_usage_api(repo):
         assert data["levels"][0]["agent"] == "claude-code"
         assert data["events"][0]["signal"] == "possible_exhaustion"
         assert data["policy"]["warn_at_percent"] == 85.0
+
+
+# --------------------------------------------------------------------------- #
+# Limits that stop several sessions, or the same session again
+# --------------------------------------------------------------------------- #
+
+
+def _codes(svc, hid):
+    return {f.code for f in svc.get_package(hid).validation}
+
+
+def test_each_session_stopped_by_the_limit_gets_its_own_checkpoint(svc, mon):
+    # Usage limits are per account, so parallel sessions stop together.
+    for session, task in (("s1", "Build the login page"), ("s2", "Fix the billing bug")):
+        mon.record_prompt("claude-code", session, task)
+    first, second = (mon.handle(normalize_claude_stop_failure(_rate_limit(s))) for s in ("s1", "s2"))
+    assert first.action == second.action == "auto_checkpoint"
+    assert {h.objective for h in svc.list_handoffs()} == {"Build the login page", "Fix the billing bug"}
+
+
+def test_second_limit_rewrites_an_automatic_checkpoint(svc, mon):
+    mon.record_prompt("claude-code", "claude-session-1", "Add rate limiting")
+    mon.record_agent_message("claude-code", "claude-session-1", "before the first limit")
+    hid = mon.handle(normalize_claude_stop_failure(_rate_limit())).handoff_id
+    mon.record_agent_message("claude-code", "claude-session-1", "before the second limit")
+    out = mon.handle(normalize_claude_stop_failure(_rate_limit()))
+
+    assert out.action == "refreshed_checkpoint" and out.handoff_id == hid
+    assert "AUTO_CHECKPOINT" in _codes(svc, hid)  # still says the agent did not write it
+    summary = svc.get_package(hid).task.summary
+    assert "before the second limit" in summary and "before the first limit" not in summary
+
+
+def test_refresh_keeps_what_the_agent_reported(svc, mon, claude, work_in_progress, repo):
+    data = work_in_progress.model_copy(update={"files_touched": [*work_in_progress.files_touched, "app/ghost.py"]})
+    hid = svc.create_handoff(data, claude, actor="agent:claude-code").handoff_id
+    assert "UNREPORTED_CHANGES" not in _codes(svc, hid)
+    mon.handle(normalize_claude_stop_failure(_rate_limit()))
+    assert svc.get_summary(hid).checkpoint_revision == 2
+    assert "UNREPORTED_CHANGES" not in _codes(svc, hid) and "CLAIMED_FILE_UNCHANGED" in _codes(svc, hid)
+
+
+def test_multi_line_message_does_not_stop_the_automatic_checkpoint(svc, mon):
+    mon.record_agent_message("claude-code", "claude-session-1", "Progress on the reset token:\n\nDone: model. Next: route.")
+    assert mon.handle(normalize_claude_stop_failure(_rate_limit())).action == "auto_checkpoint"
+
+
+def test_secret_at_the_edge_of_the_kept_message(svc, mon):
+    # Only the last 4000 characters are kept; they start in the middle of this key.
+    mon.record_agent_message("claude-code", "claude-session-1", "key sk-ant-api03-" + "K" * 80 + " " + "x" * 3950)
+    out = mon.handle(normalize_claude_stop_failure(_rate_limit()))
+    summary = svc.get_package(out.handoff_id).task.summary
+    assert "KKK" not in summary and "xxx" in summary
+
+
+def test_config_values_of_the_wrong_type_keep_the_default(repo):
+    home = repo / ".agent-handoff"
+    home.mkdir(exist_ok=True)
+    for monitoring in ({"warn_at_percent": "70", "nudge_agent": "no", "auto_checkpoint_on_limit": False}, []):
+        (home / "config.json").write_text(json.dumps({"monitoring": monitoring}), encoding="utf-8")
+        p = MonitorPolicy.load(home)
+        assert p.warn_at_percent == 85.0 and p.nudge_agent is True
+    assert p == MonitorPolicy()
+
+
+def _run_process(repo, payload: dict, *argv: str, **env: str) -> str:
+    """Run the CLI in its own process, with its own store and environment."""
+    base = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
+    base |= {"PYTHONPATH": str(Path(cli.__file__).parents[1]), "AGENT_HANDOFF_DATABASE_URL": _own_store(repo)}
+    out = subprocess.run(
+        [sys.executable, "-m", "agent_handoff", "--project", str(repo), *argv],
+        input=json.dumps(payload, ensure_ascii=False).encode("utf-8"), env=base | env, check=True, capture_output=True,
+    )  # fmt: skip
+    return out.stdout.decode("utf-8")
+
+
+def _own_store(repo) -> str:
+    return f"sqlite:///{(repo / 'own.db').as_posix()}"
+
+
+def test_hook_payload_is_utf8_whatever_the_system_encoding(repo):
+    # Windows: Python would read the pipe with the local code page.
+    prompt = "Prüfe ₹ ठीक करो"
+    _run_process(repo, {"session_id": "s", "prompt": prompt}, "hook", "claude-code", "UserPromptSubmit", PYTHONIOENCODING="cp1252")
+    svc = HandoffService(HandoffConfig.for_project(repo, _own_store(repo)))
+    try:
+        with svc.store.tx() as c:
+            assert svc.store.get_session_context(c, svc.project_id, "claude-code", "s")["first_prompt"] == prompt
+    finally:
+        svc.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses a POSIX shell")
+def test_wrapped_status_line_survives_any_system_encoding(repo):
+    # The developer's own status line disappeared when either side of the pipe
+    # held a character the local encoding doesn't know.
+    out = _run_process(
+        repo, {"workspace": "/home/ठीक"}, "statusline", "--wrap", "cat > /dev/null; printf 'main \\342\\234\\223'",
+        PYTHONUTF8="0", PYTHONCOERCECLOCALE="0", LC_ALL="C",
+    )  # fmt: skip
+    assert out.strip() == "main ✓"

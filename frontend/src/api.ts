@@ -164,6 +164,7 @@ export interface AgentStatus {
 export interface AgentSetup {
   agent: string;
   mcp_command: string[] | null;
+  mcp_command_line: string | null;
   mcp_config_snippet: string | null;
   guard_snippet: string | null;
   notes: string[];
