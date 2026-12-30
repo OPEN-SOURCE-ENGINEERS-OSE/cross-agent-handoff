@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -63,6 +64,7 @@ def test_full_cli_flow(capsys, repo, tmp_path, monkeypatch):
 
     code, out, _ = run(capsys, repo, "show", hid[:8])
     assert code == 0 and "Add rate limiting" in out and "app/main.py" in out
+    assert re.search(r"Expires\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \(in [^)]+\)", out)
 
     monkeypatch.setattr(cli, "is_interactive", lambda: True)
     monkeypatch.setattr(cli, "prompt", lambda _: hid[:8])
@@ -138,3 +140,20 @@ def test_list_and_inbox_json_output(capsys, repo, tmp_path):
     # Nothing is delivered to codex yet, so its inbox stays an empty array.
     code, out, _ = run(capsys, repo, "inbox", "--agent", "codex", "--json")
     assert code == 0 and json.loads(out) == []
+
+
+@pytest.mark.parametrize(
+    ("delta", "expected"),
+    [
+        (timedelta(days=2, hours=5), "in 2d 5h"),
+        (timedelta(hours=-3), "expired 3h ago"),
+        (timedelta(minutes=15), "in 15m"),
+        (timedelta(hours=1, minutes=20), "in 1h 20m"),
+        (timedelta(seconds=30), "in less than a minute"),
+        (timedelta(seconds=-30), "expired less than a minute ago"),
+        (timedelta(0), "expired less than a minute ago"),
+    ],
+)
+def test_relative_expiry(delta, expected):
+    now = datetime(2026, 12, 16, 12, tzinfo=timezone.utc)
+    assert cli._format_relative_expiry(now + delta, now) == expected
