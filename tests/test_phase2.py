@@ -370,7 +370,8 @@ def test_cli_agents_and_connect(repo, capsys, monkeypatch):
 
     assert cli.main(["--project", str(repo), "connect", "codex"]) == 0
     out = capsys.readouterr().out
-    assert "codex mcp add agent-handoff --" in out and "Nothing is changed" in out
+    dashes = '"--"' if os.name == "nt" else "--"  # see shell_join
+    assert f"codex mcp add agent-handoff {dashes} " in out and "Nothing is changed" in out
 
 
 # --------------------------------------------------------------------------- #
