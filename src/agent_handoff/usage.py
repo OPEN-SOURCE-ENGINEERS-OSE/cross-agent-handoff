@@ -18,14 +18,15 @@ without the developer.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from .agents import resolve_agent
-from .models import Finding, HandoffSummary
+from .models import Finding, HandoffPackage, HandoffSummary
 from .monitoring import (
     TRIGGER_FOR_SIGNAL,
     MonitorPolicy,
+    Reliability,
     UsageEvent,
     UsageLevel,
     UsageSignal,
@@ -57,7 +58,7 @@ class UsageMonitor:
     # ------------------------------------------------------------------ #
     # Signals
     # ------------------------------------------------------------------ #
-    def handle(self, event: UsageEvent) -> Outcome:
+    def handle(self, event: UsageEvent, *, always_checkpoint: bool = False) -> Outcome:
         """Record a normalized event and apply the policy."""
         with self.svc.store.tx() as c:
             event_id = self.svc.store.add_usage_event(
@@ -79,7 +80,7 @@ class UsageMonitor:
         action, handoff_id = "recorded", None
         if event.signal in TRIGGER_FOR_SIGNAL:
             action = "notified"  # visible in `handoff usage`, the dashboard and the status line
-            if self.policy.auto_checkpoint(event.signal):
+            if always_checkpoint or self.policy.auto_checkpoint(event.signal):
                 try:
                     action, handoff_id = self.prepare_checkpoint(event)
                 except Exception as e:  # never let a hook crash the agent's session
@@ -90,6 +91,28 @@ class UsageMonitor:
         with self.svc.store.tx() as c:
             self.svc.store.set_usage_event_outcome(c, event_id, action, handoff_id)
         return Outcome(event_id, action, handoff_id)
+
+    def launched_agent_quit(self, handoff: HandoffSummary, exit_code: int, launched_at: datetime) -> str | None:
+        """An agent started with ``handoff launch`` quit with an error before
+        it completed its handoff, for example at a usage limit. Returns the
+        checkpoint that holds its work. The hooks can't be relied on here: in
+        headless mode Claude Code quits without waiting for ``StopFailure``."""
+        agent = handoff.destination_agent.agent  # type: ignore[union-attr]
+        for h in self.svc.list_handoffs([HandoffStatus.PENDING_APPROVAL]):
+            if h.source_agent.agent == agent and h.updated_at >= launched_at:
+                return h.handoff_id  # saved during this run, by the agent or a hook
+        event = UsageEvent(
+            agent=agent,
+            session_id=(handoff.acknowledged_by or {}).get("session_id"),
+            signal=UsageSignal.SESSION_INTERRUPTED,
+            reliability=Reliability.PROVIDER_REPORTED,
+            source=f"{agent}:exit-code",
+            summary=f"{agent} quit with exit code {exit_code} before completing handoff {handoff.handoff_id[:12]}.",
+            detail={"exit_code": exit_code, "handoff_id": handoff.handoff_id},
+        )
+        # Nobody can continue a headless session, so save it whatever the
+        # policy for interrupted sessions says.
+        return self.handle(event, always_checkpoint=True).handoff_id
 
     def record_levels(self, levels: list[UsageLevel]) -> list[Outcome]:
         with self.svc.store.tx() as c:
@@ -124,7 +147,7 @@ class UsageMonitor:
         with self.svc.store.tx() as c:
             ctx = self.svc.store.get_session_context(c, self.svc.project_id, event.agent, event.session_id)
         source = resolve_agent(event.agent, event.session_id)
-        data = automatic_input(source, event, ctx)
+        data = automatic_input(source, event, ctx, self._current_work(event.agent, event.session_id))
         auto = Finding(
             code=AUTO_CHECKPOINT,
             severity="warning",
@@ -140,6 +163,22 @@ class UsageMonitor:
             return "refreshed_checkpoint", s.handoff_id
         s = self.svc.create_handoff(data, source, trigger, actor=ACTOR, extra_findings=[auto, finding])
         return "auto_checkpoint", s.handoff_id
+
+    def _current_work(self, agent: str, session_id: str | None) -> HandoffPackage | None:
+        """The handoff this session is working on, if any."""
+        st = self.svc.project_status()
+        if not st["locked"] or st["agent"] != agent:
+            return None
+        if st["status"] not in (HandoffStatus.ACKNOWLEDGED, HandoffStatus.IN_PROGRESS):
+            return None
+        owner = st["session_id"]
+        if session_id and owner != session_id:
+            # Codex's MCP server doesn't know the session id that its hooks
+            # report. An id that the hooks know too is really another session.
+            with self.svc.store.tx() as c:
+                if self.svc.store.get_session_context(c, self.svc.project_id, agent, owner):
+                    return None
+        return self.svc.get_package(st["handoff_id"])
 
     def _is_automatic(self, handoff: HandoffSummary) -> bool:
         return any(f.code == AUTO_CHECKPOINT for f in self.svc.get_package(handoff.handoff_id).validation)

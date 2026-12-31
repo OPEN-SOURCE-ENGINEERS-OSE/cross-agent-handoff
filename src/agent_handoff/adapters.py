@@ -87,6 +87,7 @@ class BaseAgentAdapter(ABC):
     supports_mcp: ClassVar[bool] = False
     supports_edit_guard: ClassVar[bool] = False
     usage_capabilities: ClassVar[tuple[Capability, ...]] = ()
+    headless_permissions: ClassVar[str | None] = None  # flags the agent needs to work on a handoff unattended
 
     # ------------------------------------------------------------------ #
     def identity(self, session_id: str | None = None) -> AgentRef:
@@ -172,6 +173,7 @@ class ClaudeCodeAdapter(BaseAgentAdapter):
     supports_mcp = True
     supports_edit_guard = True
     usage_capabilities = (Capability.LIMIT_EVENTS, Capability.USAGE_LEVELS)
+    headless_permissions = f"--permission-mode acceptEdits --allowedTools mcp__{MCP_SERVER_NAME}"
 
     def is_current(self, environ: Mapping[str, str]) -> bool:
         # Claude Code sets CLAUDECODE=1 for commands it runs.
@@ -213,6 +215,8 @@ class ClaudeCodeAdapter(BaseAgentAdapter):
             guard_snippet=f"# .claude/settings.json: blocks edits while another agent owns this project\n{guard}",
             notes=[
                 "Claude Code asks you to approve project-scoped MCP servers before first use.",
+                "`claude -p` can't ask you for permission. To let a launched Claude Code use the handoff tools and "
+                f"edit files, pass `handoff launch <id> --execute -- {self.headless_permissions}`.",
                 "Usage levels are only reported to the status line for Claude.ai subscribers (Pro/Max) or a "
                 "gateway spend limit, and only after the first response of a session.",
             ],
@@ -249,6 +253,7 @@ class CodexAdapter(BaseAgentAdapter):
     supports_mcp = True
     supports_edit_guard = True
     usage_capabilities = (Capability.ERROR_EVENTS,)
+    headless_permissions = "--sandbox workspace-write"
 
     def is_current(self, environ: Mapping[str, str]) -> bool:
         return self.current_session(environ) is not None
@@ -279,21 +284,22 @@ class CodexAdapter(BaseAgentAdapter):
                     "PreToolUse": [
                         {
                             "matcher": "apply_patch|Edit|Write",
-                            "hooks": [{"type": "command", "command": shell_join([*server_argv[:-3], "guard", "--agent", self.agent])}],
+                            "hooks": [{"type": "command", "command": _codex_hook([*server_argv[:-3], "guard", "--agent", self.agent])}],
                         }
                     ]
                 },
             ),
             notes=[
                 "`codex exec` runs read-only by default. To let a launched Codex edit files, pass "
-                "`handoff launch <id> --execute -- --sandbox workspace-write`.",
-                "Codex only runs hooks you have reviewed and trusted: open `/hooks` in Codex after adding them.",
+                f"`handoff launch <id> --execute -- {self.headless_permissions}`.",
+                "Codex only runs a project's hooks if you trust the project and have reviewed and trusted the hooks: "
+                "open `/hooks` in Codex after adding them. Until then the edit guard does nothing.",
                 "Codex documents no structured usage-limit event. A failed model request whose message mentions "
                 "a limit is recorded as *possible* exhaustion (heuristic) and does not create a checkpoint by default.",
             ],
             monitor_snippet=self._hooks_snippet(
                 "usage monitoring (failed requests, interrupts, prompt and last message)",
-                {ev: [{"hooks": [{"type": "command", "command": shell_join([*server_argv[:-3], "hook", self.agent, ev])}]}]
+                {ev: [{"hooks": [{"type": "command", "command": _codex_hook([*server_argv[:-3], "hook", self.agent, ev])}]}]
                  for ev in ("PostModelRequest", "Interrupt", "UserPromptSubmit", "Stop")},
             ),
         )
@@ -356,13 +362,23 @@ def _toml_str(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _codex_hook(argv: list[str]) -> str:
+    """Codex runs hooks in the user's own shell, on Windows PowerShell. For
+    PowerShell a line that starts with a quoted path is text, not a command."""
+    if os.name != "nt":
+        return shell_join(argv)
+    quoted = [a if re.fullmatch(r"[\w:\\./~+-]+", a) else "'" + a.replace("'", "''") + "'" for a in argv]
+    return " ".join(quoted) if quoted == argv else "& " + " ".join(quoted)
+
+
 def shell_join(argv: list[str]) -> str:
     """One command line, for hook settings and for the developer to paste."""
     if os.name != "nt":
         return shlex.join(argv)
 
     def quote(arg: str) -> str:
-        if arg and not re.search(r"[^\w@%+=:,./-]", arg):
+        # PowerShell keeps a bare -- from programs that npm installed.
+        if arg and arg != "--" and not re.search(r"[^\w@%+=:,./-]", arg):
             return arg
         # Backslashes in front of a quote are doubled, also of the closing one.
         return '"' + re.sub(r'(\\*)("|\Z)', lambda m: m[1] * 2 + ('\\"' if m[2] else ""), arg) + '"'

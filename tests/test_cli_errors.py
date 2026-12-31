@@ -9,9 +9,11 @@ import subprocess
 import sys
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from agent_handoff import adapters, cli
 from agent_handoff.models import CheckpointInput
+from agent_handoff.service import HandoffService
 from agent_handoff.state import HandoffStatus as S
 
 
@@ -78,6 +80,29 @@ def test_mistyped_project_creates_nothing(capsys, tmp_path):
     code, _, err = run(capsys, tmp_path / "typo", "list")
     assert code == 2 and "project directory not found" in err
     assert not (tmp_path / "typo").exists()
+
+
+def test_store_that_cannot_be_written(capsys, repo, monkeypatch):
+    # What `handoff resume` runs into in Codex's default, read-only sandbox.
+    def fail(*_):
+        raise OperationalError("UPDATE handoffs ...", {}, Exception("attempt to write a readonly database"))
+
+    monkeypatch.setattr(cli, "_service", fail)
+    code, _, err = run(capsys, repo, "resume", "--agent", "codex")
+    assert code == 2 and "attempt to write a readonly database" in err and "MCP tools" in err
+    assert "UPDATE handoffs" not in err
+
+
+def test_approve_names_the_handoff_in_the_way(capsys, repo, svc, claude, codex, delivered, monkeypatch):
+    second = svc.create_handoff(CheckpointInput(objective="Next task"), claude, actor="t").handoff_id
+    monkeypatch.setattr(cli, "is_interactive", lambda: True)
+    monkeypatch.setattr(cli, "prompt", lambda _: pytest.fail("asked for a confirmation that can't work"))
+    code, _, err = run(capsys, repo, "approve", second, "--to", "codex")
+    assert code == 2 and f"handoff cancel {delivered[:12]}" in err
+
+    svc.acknowledge(delivered, "codex", "cx1")
+    svc.start(delivered, "codex", "cx1")
+    assert f"handoff fail {delivered[:12]} --reason" in run(capsys, repo, "approve", second, "--to", "codex")[2]
 
 
 @pytest.mark.parametrize("interrupt", [EOFError, KeyboardInterrupt])
@@ -211,10 +236,81 @@ def test_printed_launch_command_only_starts_the_agent(capsys, repo, svc, deliver
     stub = tmp_path / "codex"
     stub.write_text(f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
     stub.chmod(0o755)
-    monkeypatch.setattr(adapters.shutil, "which", lambda name: str(stub) if name == "codex" else None)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
     _, out, _ = run(capsys, repo, "launch", delivered, "--", "--sandbox", "workspace-write")
-    pasted = subprocess.run(["sh", "-c", out.strip().splitlines()[-1]], capture_output=True, text=True, cwd=repo)
+    command = out.strip().splitlines()[-1].strip()
+    assert command.startswith("codex exec ")  # not a quoted path, which PowerShell wouldn't run
+    pasted = subprocess.run(["sh", "-c", command], capture_output=True, text=True, cwd=repo)
     prompt = adapters.CodexAdapter().resume_prompt(delivered)
     assert json.loads(pasted.stdout) == ["exec", prompt, "--sandbox", "workspace-write"]
     assert pasted.stderr == "" and svc.get_summary(delivered).status == S.DISPATCHED
+
+
+# --------------------------------------------------------------------------- #
+# What a launched agent did
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def launch(capsys, repo, delivered, monkeypatch):
+    """Run ``handoff launch --execute`` with an agent that does ``work`` and quits."""
+    monkeypatch.setattr(cli, "is_interactive", lambda: True)
+
+    def _launch(exit_code, work=lambda svc: None):
+        def agent(self, *_, **__):
+            work(self)
+            return exit_code
+
+        monkeypatch.setattr(HandoffService, "launch", agent)
+        return run(capsys, repo, "launch", delivered, "--execute")
+
+    return _launch
+
+
+def _picked_up(hid):
+    def work(svc):
+        svc.acknowledge(hid, "codex", "mcp-1")
+        svc.start(hid, "codex", "mcp-1")
+
+    return work
+
+
+def test_launched_agent_that_hits_its_limit(launch, svc, delivered):
+    code, out, _ = launch(1, _picked_up(delivered))
+    saved = svc.list_handoffs([S.PENDING_APPROVAL])
+    assert code == 1 and len(saved) == 1
+    assert (saved[0].source_agent.agent, saved[0].trigger) == ("codex", "session_interrupted")
+    assert saved[0].objective == svc.get_summary(delivered).objective  # the task moves on with the work
+    assert f"handoff fail {delivered[:12]}" in out and f"handoff approve {saved[0].handoff_id[:12]} --to" in out
+
+
+def test_launched_agent_that_saved_its_own_checkpoint(launch, svc, codex, delivered):
+    def work(s):
+        _picked_up(delivered)(s)
+        s.create_handoff(CheckpointInput(objective="In my own words"), codex, actor="agent:codex")
+
+    _, out, _ = launch(1, work)
+    saved = svc.list_handoffs([S.PENDING_APPROVAL])
+    assert [h.objective for h in saved] == ["In my own words"] and saved[0].handoff_id[:12] in out
+
+
+def test_launched_agent_without_permission_to_work(launch, svc, delivered):
+    # It ends normally, so "exited with code 0" looked like success.
+    code, out, _ = launch(0)
+    assert code == 0 and "without picking up handoff" in out
+    assert f"handoff launch {delivered[:12]} --execute -- --sandbox workspace-write" in out
+    assert svc.get_summary(delivered).status == S.DISPATCHED and not svc.list_handoffs([S.PENDING_APPROVAL])
+
+
+def test_launched_agent_that_ended_normally(launch, svc, delivered):
+    _, out, _ = launch(0, _picked_up(delivered))
+    assert "without completing handoff" in out and not svc.list_handoffs([S.PENDING_APPROVAL])
+
+
+def test_launched_agent_that_finished(launch, delivered):
+    def work(s):
+        _picked_up(delivered)(s)
+        s.complete(delivered, "codex", "mcp-1", "done")
+
+    assert f"Codex CLI completed handoff {delivered[:12]}." in launch(0, work)[1]

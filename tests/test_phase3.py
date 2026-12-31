@@ -375,6 +375,42 @@ def test_second_limit_rewrites_an_automatic_checkpoint(svc, mon):
     assert "before the second limit" in summary and "before the first limit" not in summary
 
 
+@pytest.fixture
+def continued(svc, codex, claude, work_in_progress) -> str:
+    """A handoff that Claude Code took over from Codex and is working on."""
+    hid = svc.create_handoff(work_in_progress, codex, actor="agent:codex").handoff_id
+    svc.approve(hid, actor="d", destination=claude, reviewed_revision=1, continuation_instructions="Only fix the burst test")
+    svc.dispatch(hid, actor="d")
+    svc.receive(hid, "claude-code")
+    svc.acknowledge(hid, "claude-code", "claude-session-1")
+    svc.start(hid, "claude-code", "claude-session-1")
+    return hid
+
+
+def test_limit_while_working_on_a_handoff_passes_its_task_on(svc, mon, continued):
+    # All the session was told is to continue, so that became the task.
+    mon.record_prompt("claude-code", "claude-session-1", f"A coding task was handed off to you (handoff {continued}).")
+    mon.record_prompt("claude-code", "claude-session-1", "Also update the README")
+    out = mon.handle(normalize_claude_stop_failure(_rate_limit()))
+    old, new = svc.get_package(continued), svc.get_package(out.handoff_id)
+
+    assert new.handoff_id != old.handoff_id and new.task.objective == old.task.objective
+    assert new.progress == old.progress and new.constraints == old.constraints and new.decisions == old.decisions
+    assert set(old.next_steps) <= set(new.next_steps)
+    assert old.task.original_instructions in new.task.original_instructions
+    assert "Only fix the burst test" in new.task.original_instructions
+    assert "Also update the README" in new.task.original_instructions
+    assert "was handed off to you" not in new.task.original_instructions
+    assert f"was working on handoff {continued[:12]} from codex" in new.task.summary
+
+
+def test_limit_in_another_session_does_not_take_that_task(svc, mon, continued):
+    for session, task in (("claude-session-1", "Continue the handoff"), ("s2", "Fix the billing bug")):
+        mon.record_prompt("claude-code", session, task)
+    out = mon.handle(normalize_claude_stop_failure(_rate_limit("s2")))
+    assert svc.get_package(out.handoff_id).task.objective == "Fix the billing bug"
+
+
 def test_refresh_keeps_what_the_agent_reported(svc, mon, claude, work_in_progress, repo):
     data = work_in_progress.model_copy(update={"files_touched": [*work_in_progress.files_touched, "app/ghost.py"]})
     hid = svc.create_handoff(data, claude, actor="agent:claude-code").handoff_id
