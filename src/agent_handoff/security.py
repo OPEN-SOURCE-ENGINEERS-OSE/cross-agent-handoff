@@ -17,6 +17,7 @@ fails rather than leaking.
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import re
 from collections import Counter
@@ -43,6 +44,9 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("slack_token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}")),
     ("stripe_key", re.compile(r"\b[rs]k_(?:live|test)_[0-9A-Za-z]{16,}")),
+    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{30,}\b")),
+    ("sendgrid_api_key", re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")),
+    ("twilio_api_key", re.compile(r"\bSK[0-9a-fA-F]{32}\b")),
     ("npm_token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
     (
         "jwt",
@@ -51,14 +55,19 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("bearer_token", re.compile(r"(?i)(?<=bearer\s)[A-Za-z0-9._~+/=-]{20,}")),
 ]
 
-# user:password@ in connection strings / URLs -> redact only the password.
-_URL_CREDENTIALS = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@'\"]+):(?!\[REDACTED)([^\s@/'\"]+)@")
+# The next two patterns start at "://" and at the secret word, not at the
+# beginning of the scheme or name. Matching the part before them as well finds
+# nothing more, but takes quadratic time on long unbroken lines (minified
+# files, SVG paths): a single 40 KB line took over 30 seconds.
 
-_SECRET_NAME = r"[A-Za-z0-9_.\-]*(?:secret|passw(?:or)?d|passwd|pwd|token|api[_\-]?key|access[_\-]?key|private[_\-]?key|client[_\-]?secret|credential|auth[_\-]?key)[A-Za-z0-9_.\-]*"
+# user:password@ in connection strings / URLs -> redact only the password.
+_URL_CREDENTIALS = re.compile(r"(?i)(?<=[a-z0-9+.\-])(://[^\s:/@'\"]+):(?!\[REDACTED)([^\s@/'\"]+)@")
+
+_SECRET_NAME = r"(?:secret|passw(?:or)?d|passwd|pwd|token|api[_\-]?key|access[_\-]?key|private[_\-]?key|client[_\-]?secret|credential|auth[_\-]?key)[A-Za-z0-9_.\-]{0,200}+"
 
 # NAME = value / NAME: value / "name": "value"
 _ASSIGNMENT = re.compile(
-    r"(?i)(?P<key>[\"']?\b" + _SECRET_NAME + r"[\"']?)"
+    r"(?i)(?P<key>" + _SECRET_NAME + r"[\"']?)"
     r"(?P<sep>\s*(?::=|=|:)\s*)"
     r"(?P<q>[\"']?)(?P<val>[^\s\"',;]{6,})(?P=q)"
 )
@@ -67,6 +76,10 @@ _ASSIGNMENT = re.compile(
 _NON_LITERAL_VALUE = re.compile(
     r"^(?:\$|\{|<|os\.|process\.|env\b|getenv|config\.|settings\.|self\.|this\.|\[REDACTED)|[()\[\]]"
 )
+
+# "(password: hunter2)": the bracket closes the remark, not the value. A digit
+# or symbol is required, so type hints such as "(token: AuthToken)" stay.
+_REMARK_VALUE = re.compile(r"(?=[^()\[\]{}]*[^A-Za-z_.()\[\]{}])[^()\[\]{}]{6,}(?=[)\]}]+[.!?]*\Z)")
 
 _ENV_SECRET_NAME = re.compile(
     r"(?i)(?:^|_)(?:auth|pwd|dsn|cookie|pat)(?:_|$)"
@@ -168,16 +181,37 @@ class SecretRedactor:
 
         text = _URL_CREDENTIALS.sub(_url, text)
 
-        def _assign(m: re.Match[str]) -> str:
-            val = m.group("val")
-            if _NON_LITERAL_VALUE.search(val) or _is_placeholder(val):
-                return m.group(0)
-            counts["secret_assignment"] += 1
-            q = m.group("q")
-            return f"{m.group('key')}{m.group('sep')}{q}{REDACTION_TEMPLATE.format(kind='secret_value')}{q}"
+        return RedactionResult(self._redact_assignments(text, counts), counts)
 
-        text = _ASSIGNMENT.sub(_assign, text)
-        return RedactionResult(text, counts)
+    @staticmethod
+    def _redact_assignments(text: str, counts: Counter[str]) -> str:
+        """Redact the values of ``SECRET=value`` assignments.
+
+        Assignments can overlap: in ``?token=$TOKEN&password=hunter2`` a value
+        that is no secret contains one, and in ``token = password = "hunter2"``
+        a value is also the next name. So the search goes on from the start of
+        each value, not from its end, and overlapping values are merged."""
+        spans: list[list[int]] = []
+        pos = 0
+        while m := _ASSIGNMENT.search(text, pos):
+            val = m.group("val")
+            pos, end = m.span("val")
+            if ":" in m.group("sep") and (remark := _REMARK_VALUE.match(val)):
+                val = remark.group()
+                end = pos + len(val)
+            if _NON_LITERAL_VALUE.search(val) or _is_placeholder(val):
+                continue
+            if spans and pos < spans[-1][1]:
+                spans[-1][1] = max(end, spans[-1][1])
+            else:
+                spans.append([pos, end])
+        parts: list[str] = []
+        done = 0
+        for start, end in spans:
+            counts["secret_assignment"] += 1
+            parts += [text[done:start], REDACTION_TEMPLATE.format(kind="secret_value")]
+            done = end
+        return "".join([*parts, text[done:]])
 
     def scan(self, text: str) -> list[str]:
         """Return the kinds of secrets present in ``text`` (empty if clean)."""
@@ -201,6 +235,16 @@ class SecretRedactor:
         kinds = self.scan(text)
         if kinds:
             raise SecretLeakError(kinds)
+
+    def assert_no_secrets_json(self, text: str) -> None:
+        """The same gate for serialized JSON; scans each decoded string.
+
+        In the raw text a line break is the two characters ``\\n``, so
+        harmless prose such as "the auth token:\\n\\nNext, ..." would look like
+        a value assigned to a secret name and block the whole checkpoint."""
+        _, counts = self.redact_obj(json.loads(text))
+        if counts:
+            raise SecretLeakError(counts)
 
 
 def _is_placeholder(val: str) -> bool:

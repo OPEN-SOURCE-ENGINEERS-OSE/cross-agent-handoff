@@ -22,7 +22,6 @@ from .adapters import get_adapter
 from .agents import resolve_agent
 from .models import CheckpointInput, HandoffTrigger
 from .service import HandoffConfig, HandoffService
-from .state import HandoffStatus
 
 
 class HandoffTools:
@@ -50,9 +49,14 @@ class HandoffTools:
         if handoff_id:
             hid = self._id(handoff_id)
         else:
-            waiting = [s for s in self.svc.inbox(self.agent) if s.status == HandoffStatus.DISPATCHED]
+            waiting = self.svc.resumable(self.agent, self.session_id)
             if not waiting:
-                return f"No dispatched handoffs are waiting for {self.agent}."
+                taken = [
+                    f"\nHandoff {s.handoff_id[:12]} is {s.status.value} in another {self.agent} session "
+                    f"({(s.acknowledged_by or {}).get('session_id')}); leave it to that session and tell the developer."
+                    for s in self.svc.inbox(self.agent)
+                ]
+                return f"No dispatched handoffs are waiting for {self.agent}." + "".join(taken)
             if len(waiting) > 1:
                 ids = ", ".join(s.handoff_id[:12] for s in waiting)
                 return f"Several handoffs are waiting ({ids}); call handoff_resume with one handoff_id."
@@ -106,6 +110,13 @@ class HandoffTools:
 
 def build_server(config: HandoffConfig, agent: str, session_id: str | None = None):
     from mcp.server.fastmcp import FastMCP
+    from mcp.types import ToolAnnotations
+
+    # A tool without these hints counts as destructive and open to the outside
+    # world. Codex then asks the developer before every call, and refuses all
+    # of them in headless mode (`handoff launch`), where nobody can answer.
+    reads = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+    records = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 
     svc = HandoffService(config)
     tools = HandoffTools(svc, agent, session_id)
@@ -119,39 +130,39 @@ def build_server(config: HandoffConfig, agent: str, session_id: str | None = Non
         ),
     )
 
-    @mcp.tool()
+    @mcp.tool(annotations=reads)
     def handoff_inbox() -> str:
         """List handoffs delivered to you that are not finished yet."""
         return tools.inbox()
 
-    @mcp.tool()
+    @mcp.tool(annotations=records)
     def handoff_resume(handoff_id: str | None = None) -> str:
         """Load an approved handoff, compare it with the live workspace, and
         acknowledge it. Returns the briefing and a drift report. Read it fully
         and inspect the real files before changing anything."""
         return tools.resume(handoff_id)
 
-    @mcp.tool()
+    @mcp.tool(annotations=records)
     def handoff_start(handoff_id: str) -> str:
         """Mark that you are starting work on an acknowledged handoff."""
         return tools.start(handoff_id)
 
-    @mcp.tool()
+    @mcp.tool(annotations=records)
     def handoff_complete(handoff_id: str, summary: str) -> str:
         """Mark a handoff you started as completed, with a short summary of what you did."""
         return tools.complete(handoff_id, summary)
 
-    @mcp.tool()
+    @mcp.tool(annotations=reads)
     def handoff_verify(handoff_id: str) -> str:
         """Compare a handoff's checkpoint with the current workspace (drift report)."""
         return tools.verify(handoff_id)
 
-    @mcp.tool()
+    @mcp.tool(annotations=reads)
     def handoff_project_status() -> str:
         """Which agent currently owns this project, and whether you may edit it."""
         return tools.project_status()
 
-    @mcp.tool()
+    @mcp.tool(annotations=records)
     def handoff_checkpoint(
         objective: str,
         summary: str = "",

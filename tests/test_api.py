@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
 from agent_handoff.api import create_app
+from agent_handoff.models import CheckpointInput
 from agent_handoff.service import HandoffConfig
 
 TOKEN = "t" * 32
@@ -41,6 +44,32 @@ def test_approval_requires_developer_token(client, repo):
     assert client.get(f"/api/handoffs/{h['handoff_id']}").json()["summary"]["status"] == "PENDING_APPROVAL"
 
 
+def test_developer_starts_manual_handoff_from_ui(client, repo):
+    """The plan's manual button: needs the token, captures git, and still
+    waits for approval rather than going anywhere."""
+    (repo / "app" / "main.py").write_text("x = 3\n", encoding="utf-8")
+    body = {
+        "source_agent": "codex",
+        "input": {"objective": "Finish the parser", "summary": "half done", "pending_tasks": ["tests"], "next_steps": ["run pytest"]},
+    }
+    assert client.post("/api/handoffs/manual", json=body).status_code == 401
+    assert client.get("/api/handoffs").json() == []
+
+    r = client.post("/api/handoffs/manual", json=body, headers={"X-Approval-Token": TOKEN})
+    assert r.status_code == 201, r.text
+    s = r.json()
+    assert s["status"] == "PENDING_APPROVAL" and s["trigger"] == "manual"
+    assert s["source_agent"]["agent"] == "codex" and s["destination_agent"] is None
+
+    detail = client.get(f"/api/handoffs/{s['handoff_id']}").json()
+    assert "app/main.py" in [c["path"] for c in detail["package"]["workspace"]["changes"]]
+    created = client.get(f"/api/handoffs/{s['handoff_id']}/events").json()[0]
+    assert created["kind"] == "created" and created["actor"] == "developer:ui"
+
+    bad = body | {"source_agent": "mystery"}
+    assert client.post("/api/handoffs/manual", json=bad, headers={"X-Approval-Token": TOKEN}).status_code == 422
+
+
 def test_approve_and_dispatch_via_api(client, repo):
     h = _create(client, repo)
     r = client.post(
@@ -75,3 +104,106 @@ def test_reject_via_api(client, repo):
 
 def test_not_found(client):
     assert client.get("/api/handoffs/doesnotexist").status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# Endpoints used by the web UI
+# --------------------------------------------------------------------------- #
+
+
+def test_auth_check(client):
+    assert client.get("/api/auth/check").status_code == 401
+    assert client.get("/api/auth/check", headers={"X-Approval-Token": TOKEN}).json() == {"ok": True}
+
+
+def test_summary_carries_delivery_and_ownership_fields(client, repo):
+    h = _create(client, repo)
+    client.post(
+        f"/api/handoffs/{h['handoff_id']}/approve",
+        json={"destination_agent": "codex", "reviewed_revision": 1},
+        headers={"X-Approval-Token": TOKEN},
+    )
+    s = client.get("/api/handoffs").json()[0]
+    assert s["delivery_attempts"] == 1 and s["ack_deadline"] is not None
+    assert client.get("/api/project/status").json()["agent"] == "codex"
+    prompt = client.get(f"/api/handoffs/{h['handoff_id']}/resume-prompt").json()
+    assert prompt["agent"] == "codex" and h["handoff_id"] in prompt["prompt"]
+
+
+def test_diff_endpoint(client, repo):
+    h = _create(client, repo)  # modifies tracked app/main.py
+    r = client.get(f"/api/handoffs/{h['handoff_id']}/diff")
+    assert r.status_code == 200 and "x = 2" in r.text
+
+
+def test_agent_setup_and_agents(client):
+    setup = client.get("/api/agents/codex/setup").json()
+    assert setup["mcp_command"][:3] == ["codex", "mcp", "add"]
+    assert client.get("/api/agents/nope/setup").status_code == 422
+    agents = client.get("/api/agents").json()
+    assert {"claude-code", "codex"} <= {a["agent"] for a in agents}
+
+
+def test_reopen_and_fail_require_token(client, repo):
+    h = _create(client, repo)
+    assert client.post(f"/api/handoffs/{h['handoff_id']}/fail", json={"reason": "x"}).status_code == 401
+    r = client.post(f"/api/handoffs/{h['handoff_id']}/fail", json={"reason": "x"}, headers={"X-Approval-Token": TOKEN})
+    assert r.json()["status"] == "FAILED"
+    r = client.post(f"/api/handoffs/{h['handoff_id']}/reopen", json={}, headers={"X-Approval-Token": TOKEN})
+    assert r.json()["status"] == "PENDING_APPROVAL"
+
+
+def test_rejects_foreign_host_header(client):
+    # DNS-rebinding protection: only localhost names are accepted.
+    assert client.get("/api/health", headers={"Host": "evil.example"}).status_code == 400
+    assert client.get("/api/health", headers={"Host": "127.0.0.1:8765"}).status_code == 200
+
+
+def test_serves_built_ui(repo, tmp_path):
+    ui = tmp_path / "webui"
+    ui.mkdir()
+    (ui / "index.html").write_text("<div id=root>handoff ui</div>", encoding="utf-8")
+    app = create_app(HandoffConfig.for_project(repo), approval_token=TOKEN, webui_dir=ui)
+    with TestClient(app) as c:
+        assert "handoff ui" in c.get("/").text
+        assert c.get("/api/health").json()["status"] == "ok"
+        assert c.get("/api/does-not-exist").status_code == 404  # API 404s are not swallowed by the UI
+    app.state.service.close()
+
+
+def test_hint_when_ui_not_built(repo, tmp_path):
+    app = create_app(HandoffConfig.for_project(repo), approval_token=TOKEN, webui_dir=tmp_path / "missing")
+    with TestClient(app) as c:
+        assert "npm run build" in c.get("/").text
+    app.state.service.close()
+
+
+def test_changes_requested_by_other_websites_are_refused(client, repo):
+    """Any page open in the developer's browser can send requests to localhost."""
+    body = json.dumps({"source_agent": "codex", "input": {"objective": "planted", "next_steps": ["x"]}})
+    as_json = {"Content-Type": "application/json"}
+    for origin in ("https://evil.example", "null", "http://["):
+        for headers in ({"Origin": origin, **as_json}, {"Origin": origin}):  # a browser can also leave out the type
+            assert client.post("/api/handoffs", content=body, headers=headers).status_code == 403
+    assert client.get("/api/handoffs").json() == []
+
+    # The web UI, the Vite dev server, and agents or scripts (no Origin) still work.
+    for headers in ({"Origin": "http://127.0.0.1:8765"}, {"Origin": "http://localhost:5173"}, {}):
+        assert client.post("/api/handoffs", content=body, headers=headers | as_json).status_code == 201
+
+
+def test_token_with_non_ascii_characters_is_just_wrong(client):
+    assert client.get("/api/auth/check", headers={"X-Approval-Token": "café".encode("latin-1") * 6}).status_code == 401
+
+
+def test_detail_shows_the_revision_that_would_be_approved(client, repo):
+    h = _create(client, repo)
+    auth = {"X-Approval-Token": TOKEN}
+    url = f"/api/handoffs/{h['handoff_id']}"
+    client.post(f"{url}/approve", json={"destination_agent": "codex", "reviewed_revision": 1}, headers=auth)
+    client.post(f"{url}/fail", json={"reason": "x"}, headers=auth)
+    data = CheckpointInput(objective="Second plan", next_steps=["step"])
+    client.app.state.service.recheckpoint(h["handoff_id"], data, actor="agent:claude-code")
+    detail = client.get(url).json()
+    assert detail["summary"]["checkpoint_revision"] == detail["package"]["checkpoint_revision"] == 2
+    assert detail["package"]["task"]["objective"] == "Second plan"

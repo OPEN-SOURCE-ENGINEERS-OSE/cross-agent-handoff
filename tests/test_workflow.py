@@ -371,3 +371,185 @@ def test_non_git_workspace(tmp_path, claude, clock):
         assert pkg.workspace.changes[0].provenance == Provenance.REPORTED
     finally:
         svc.close()
+
+
+def test_test_command_output_does_not_cause_drift(svc, claude, work_in_progress, repo):
+    # A test run that writes a file (like a cache) must not make the fresh checkpoint look stale.
+    cmd = 'python -c "open(\'.test-cache\', \'w\').write(\'x\')"'
+    hid = svc.create_handoff(work_in_progress, claude, actor="t", test_command=cmd).handoff_id
+    assert svc.verify(hid).clean
+
+
+# --------------------------------------------------------------------------- #
+# The developer approves what they were shown
+# --------------------------------------------------------------------------- #
+
+
+def _failed(svc, claude, codex, data, **kw):
+    hid = svc.create_handoff(data, claude, actor="t").handoff_id
+    _delivered(svc, hid, codex, **kw)
+    svc.acknowledge(hid, "codex", "codex-1")
+    svc.start(hid, "codex", "codex-1")
+    svc.fail(hid, actor="developer:test", reason="codex crashed")
+    return hid
+
+
+def test_review_shows_the_new_checkpoint_after_a_failed_handoff(svc, claude, codex, work_in_progress, repo):
+    """The old approved package must not be shown while a newer revision is
+    waiting for approval."""
+    hid = _failed(svc, claude, codex, work_in_progress)
+    (repo / "app" / "main.py").write_text("def handler():\n    return 'second try'\n", encoding="utf-8")
+    s = svc.recheckpoint(hid, work_in_progress.model_copy(update={"objective": "New plan"}), actor="t")
+
+    assert svc.get_package(hid).checkpoint_revision == s.checkpoint_revision == 2
+    assert svc.get_detail(hid).package.task.objective == s.objective == "New plan"
+    assert "second try" in svc.diff_text(hid)
+    assert svc.verify(hid).clean
+    # The old session owns nothing any more.
+    assert s.acknowledged_by is None and s.claimed_by is None
+
+    _delivered(svc, hid, codex)
+    assert svc.receive(hid, "codex").package.task.objective == "New plan"
+
+
+def test_new_objective_of_a_pending_handoff_shows_in_lists(svc, claude, work_in_progress):
+    hid = svc.create_handoff(work_in_progress, claude, actor="t").handoff_id
+    svc.recheckpoint(hid, work_in_progress.model_copy(update={"objective": "New plan"}), actor="t")
+    assert [h.objective for h in svc.list_handoffs()] == ["New plan"]
+
+
+def test_reopened_review_does_not_show_instructions_that_are_not_sent(svc, claude, codex, work_in_progress):
+    hid = _failed(svc, claude, codex, work_in_progress, continuation_instructions="Only touch the tests.")
+    assert svc.get_package(hid).continuation_instructions == "Only touch the tests."  # what was sent
+    svc.reopen(hid, actor="developer:test")
+    pkg = svc.get_package(hid)
+    assert pkg.continuation_instructions is None and pkg.destination_agent is None
+
+
+def test_checkpoint_saved_during_approval_makes_the_review_stale(make_service, claude, codex, work_in_progress, monkeypatch):
+    svc, other = make_service(), make_service()
+    hid = svc.create_handoff(work_in_progress, claude, actor="t").handoff_id
+    real, calls = svc._serialize_checked, []
+
+    def slow_serialize(pkg):
+        if not calls:  # between reading the checkpoint and storing the approval
+            calls.append(1)
+            other.recheckpoint(hid, work_in_progress, actor="agent:claude-code")
+        return real(pkg)
+
+    monkeypatch.setattr(svc, "_serialize_checked", slow_serialize)
+    with pytest.raises(StaleReview):
+        svc.approve(hid, actor="d", destination=codex, reviewed_revision=1)
+    assert svc.get_summary(hid).status == S.PENDING_APPROVAL
+    assert not svc.project_status()["locked"]
+
+
+# --------------------------------------------------------------------------- #
+# Checkpoints: claims, test runs, secrets
+# --------------------------------------------------------------------------- #
+
+
+def _codes(pkg):
+    return {f.code for f in pkg.validation}
+
+
+def test_harmless_text_after_a_secret_word_does_not_block_the_checkpoint(svc, claude):
+    data = CheckpointInput(objective="x", summary="Left to do for the reset password:\n\n1. Add the route", next_steps=["y"])
+    assert svc.create_handoff(data, claude, actor="t").status == S.PENDING_APPROVAL
+
+
+def test_claimed_absolute_paths_match_what_git_shows(svc, claude, repo, tmp_path):
+    (repo / "app" / "main.py").write_text("changed\n", encoding="utf-8")
+    claims = [str(repo / "app" / "main.py"), "./app/main.py"]
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(repo, target_is_directory=True)
+        claims.append(str(link / "app" / "main.py"))
+    except OSError:
+        pass  # Windows without the right to create links
+    pkg = svc.get_package(svc.create_handoff(CheckpointInput(objective="x", next_steps=["y"], files_touched=claims), claude, actor="t").handoff_id)
+    assert [c.path for c in pkg.workspace.changes] == ["app/main.py"]
+    assert not {"UNREPORTED_CHANGES", "CLAIMED_FILE_UNCHANGED"} & _codes(pkg)
+
+
+def test_files_written_by_the_test_run_are_not_blamed_on_the_agent(svc, claude, work_in_progress, repo):
+    (repo / "notes.txt").write_text("not mentioned by the agent\n", encoding="utf-8")
+    cmd = 'python -c "open(\'report.xml\', \'w\').write(\'x\')"'
+    pkg = svc.get_package(svc.create_handoff(work_in_progress, claude, actor="t", test_command=cmd).handoff_id)
+    messages = {f.code: f.message for f in pkg.validation}
+    assert "report.xml" in messages["TEST_RUN_WROTE_FILES"] and "notes.txt" not in messages["TEST_RUN_WROTE_FILES"]
+    assert "notes.txt" in messages["UNREPORTED_CHANGES"] and "report.xml" not in messages["UNREPORTED_CHANGES"]
+    assert "report.xml" in {c.path for c in pkg.workspace.changes}  # still part of the snapshot
+
+
+def test_secret_at_the_edge_of_the_kept_test_output(svc, claude, work_in_progress, repo):
+    # The last 4000 characters start in the middle of this key.
+    (repo / "noisy.py").write_text("print('sk-ant-api03-' + 'K' * 80 + ' ' + 'x' * 3950)\n", encoding="utf-8")
+    pkg = svc.get_package(svc.create_handoff(work_in_progress, claude, actor="t", test_command="python noisy.py").handoff_id)
+    tail = next(t for t in pkg.test_results if t.source == "executed").output_tail
+    assert "KKK" not in tail and "xxx" in tail
+
+
+def test_briefing_has_task_notes_and_plain_labels(svc, claude, codex, repo):
+    data = CheckpointInput(
+        objective="x", next_steps=["y"], current_task={"description": "Fix burst test", "notes": "fails only on CI"}, files_touched=["ghost.py"]
+    )
+    hid = svc.create_handoff(data, claude, actor="t").handoff_id
+    _delivered(svc, hid, codex)
+    briefing = svc.receive(hid, "codex").briefing
+    assert "Fix burst test — fails only on CI" in briefing
+    assert "| `ghost.py` | no change | claimed, not in git |" in briefing
+
+
+# --------------------------------------------------------------------------- #
+# Refusals say what to do next
+# --------------------------------------------------------------------------- #
+
+
+def test_refusals_give_advice_that_works(svc, claude, codex, work_in_progress):
+    hid = svc.create_handoff(work_in_progress, claude, actor="t").handoff_id
+    _delivered(svc, hid, codex)
+    with pytest.raises(InvalidState, match="acknowledge it before starting"):
+        svc.start(hid, "codex", "codex-1")
+    svc.acknowledge(hid, "codex", "codex-1")
+    with pytest.raises(InvalidState, match="start it before completing"):
+        svc.complete(hid, "codex", "codex-1")
+
+    with pytest.raises(DuplicateAcknowledgment, match="handoff fail .*handoff reopen"):
+        svc.acknowledge(hid, "codex", "codex-2")
+    svc.start(hid, "codex", "codex-1")
+    svc.fail(hid, actor="d", reason="session gone")
+    for late in (svc.start, svc.complete):  # the old session comes back after all
+        with pytest.raises(InvalidState, match="handoff is FAILED; it can no longer"):
+            late(hid, "codex", "codex-1")
+    svc.reopen(hid, actor="d")
+    _delivered(svc, hid, codex)
+    assert svc.acknowledge(hid, "codex", "codex-2").status == S.ACKNOWLEDGED
+
+    svc.start(hid, "codex", "codex-2")
+    svc.complete(hid, "codex", "codex-2")
+    with pytest.raises(DuplicateAcknowledgment, match="already completed by session codex-2"):
+        svc.acknowledge(hid, "codex", "codex-3")
+
+
+def test_missing_files_are_reported_as_delivery_problems(svc, claude, codex, work_in_progress):
+    hid = svc.create_handoff(work_in_progress, claude, actor="t").handoff_id
+    _delivered(svc, hid, codex)
+    svc.mailbox.withdraw("codex", hid)
+    with pytest.raises(DeliveryFailed, match="missing from mailbox.*handoff reopen"):
+        svc.receive(hid, "codex")
+
+    svc.fail(hid, actor="d", reason="x")
+    svc.reopen(hid, actor="d")
+    _approve(svc, hid, codex)
+    (svc.config.home / svc.get_package(hid).workspace.git_diff_reference.path).unlink()
+    with pytest.raises(DeliveryFailed, match="stored diff cannot be read"):
+        svc.dispatch(hid, actor="d")
+
+
+def test_unknown_project_directory_is_refused_not_created(tmp_path):
+    from agent_handoff.service import HandoffConfig, HandoffError
+
+    with pytest.raises(HandoffError, match="project directory not found"):
+        HandoffConfig.for_project(tmp_path / "typo" / "project")
+    assert not (tmp_path / "typo").exists()

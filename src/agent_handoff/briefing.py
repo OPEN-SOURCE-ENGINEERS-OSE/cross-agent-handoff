@@ -37,8 +37,19 @@ def render_briefing(pkg: HandoffPackage, drift: DriftReport | None = None, *, cl
     a("2. Open the modified/created files and confirm the described progress is really there.")
     a("3. Do not redo tasks listed as completed unless you find they are broken or missing.")
     a("4. If the checkpoint and the code disagree, trust the code and tell the developer.")
-    a(f"5. When you begin work, run: `{cli} start {hid} --agent {dest}`")
-    a(f"6. When done, run: `{cli} complete {hid} --agent {dest} --summary \"...\"`")
+    a(
+        "5. When you begin work, call the `handoff_start` tool, or without the handoff MCP tools run: "
+        f"`{cli} start {hid} --agent {dest} --session <SESSION>`"
+    )
+    a(
+        "6. When done, call the `handoff_complete` tool, or run: "
+        f"`{cli} complete {hid} --agent {dest} --session <SESSION> --summary \"...\"`"
+    )
+    a("")
+    a(
+        "`<SESSION>` is the session id printed when you resumed this handoff "
+        "(`Acknowledged as ... session <SESSION>`). Only that session may work on it."
+    )
     a("")
 
     if pkg.continuation_instructions:
@@ -71,8 +82,9 @@ def render_briefing(pkg: HandoffPackage, drift: DriftReport | None = None, *, cl
     a(_bullets([t.description + (f" — {t.notes}" if t.notes else "") for t in pkg.progress.completed_tasks]))
     a("")
     if pkg.progress.current_task:
+        t = pkg.progress.current_task
         a("### In progress when interrupted")
-        a(f"- {pkg.progress.current_task.description}")
+        a(f"- {t.description}" + (f" — {t.notes}" if t.notes else ""))
         a("")
     a("### Pending")
     a(_bullets([t.description + (f" — {t.notes}" if t.notes else "") for t in pkg.progress.pending_tasks]))
@@ -100,7 +112,7 @@ def render_briefing(pkg: HandoffPackage, drift: DriftReport | None = None, *, cl
         a("|---|---|---|")
         for c in ws.changes:
             note = " (content withheld: sensitive)" if c.sensitive else ""
-            a(f"| `{c.path}`{note} | {c.change_type} | {c.provenance.value} |")
+            a(f"| `{c.path}`{note} | {c.change_label} | {c.provenance_label} |")
         a("")
     contradicted = [c.path for c in ws.changes if c.provenance == Provenance.CONTRADICTED]
     if contradicted:

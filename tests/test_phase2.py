@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import sqlite3
 import subprocess
+import sys
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import text
 
 from agent_handoff import adapters as adapters_mod
 from agent_handoff import cli
@@ -19,6 +23,7 @@ from agent_handoff.adapters import (
     MailboxOnlyAdapter,
     get_adapter,
     register_adapter,
+    shell_join,
     unregister_adapter,
 )
 from agent_handoff.agents import detect_current_agent, resolve_agent
@@ -49,7 +54,9 @@ def test_detect_when_not_installed(monkeypatch):
     monkeypatch.setattr(adapters_mod.shutil, "which", lambda _: None)
     st = CodexAdapter().detect()
     assert not st.installed and st.version is None
-    assert set(st.capabilities) == {Capability.MAILBOX, Capability.MCP}
+    assert set(st.capabilities) == {
+        Capability.MAILBOX, Capability.MCP, Capability.EDIT_GUARD, Capability.ERROR_EVENTS, Capability.SESSION_DETECTION,
+    }  # fmt: skip
     assert any("not found on PATH" in n for n in st.notes)
 
 
@@ -80,15 +87,56 @@ def test_setup_instructions():
     cx = CodexAdapter().setup(argv)
     assert cx.mcp_command[:5] == ["codex", "mcp", "add", "agent-handoff", "--"]
     assert "[mcp_servers.agent-handoff]" in cx.mcp_config_snippet
-    assert cx.guard_snippet is None
+    assert "PreToolUse" in cx.guard_snippet and "apply_patch" in cx.guard_snippet
+    assert "guard --agent codex" in cx.guard_snippet
 
     cl = ClaudeCodeAdapter().setup(["handoff", "--project", "/p", "mcp", "--agent", "claude-code"])
     assert cl.mcp_command[:6] == ["claude", "mcp", "add", "--scope", "project", "agent-handoff"]
     assert "PreToolUse" in cl.guard_snippet and "guard --agent claude-code" in cl.guard_snippet
 
 
+def test_commands_survive_the_shell(monkeypatch):
+    """Hook commands contain the project path, which can hold any character."""
+    args = ["plain", "with space", "R&D", "it's", "(new)", 'say "hi"', "$HOME", "`x`", "back\\slash", ""]
+    if os.name != "nt":
+        code = "import json, sys; print(json.dumps(sys.argv[1:]))"
+        out = subprocess.run(["sh", "-c", shell_join([sys.executable, "-c", code, *args])], capture_output=True, text=True, check=True)
+        assert json.loads(out.stdout) == args
+    with monkeypatch.context() as m:
+        m.setattr(adapters_mod.os, "name", "nt")
+        line = shell_join(["codex", "add", "--", r"D:\Open Source\R&D", "D:\\", 'say "hi"', "guard"])
+    assert line == r'''codex add "--" "D:\Open Source\R&D" "D:\\" "say \"hi\"" guard'''
+
+
+def test_codex_hooks_run_in_powershell(monkeypatch):
+    """Codex runs hooks in PowerShell on Windows, which only prints a line
+    that starts with a quoted path: no edit guard, no monitoring."""
+    args = ["plain", "with space", "R&D", "it's", "(new)", "$HOME", "`x`", "back\\slash"]
+    code = "import json, sys; print(json.dumps(sys.argv[1:]))"
+    with monkeypatch.context() as m:
+        m.setattr(adapters_mod.os, "name", "nt")
+        simple = adapters_mod._codex_hook([r"C:\py\handoff.exe", "--project", r"D:\code", "guard"])
+        spaces = adapters_mod._codex_hook([r"C:\my py\handoff.exe", "--project", r"D:\it's", "guard"])
+        line = adapters_mod._codex_hook([sys.executable, "-c", code, *args])
+    assert simple == r"C:\py\handoff.exe --project D:\code guard"  # also right for cmd.exe
+    assert spaces == r"& 'C:\my py\handoff.exe' --project 'D:\it''s' guard"
+
+    powershell = shutil.which("pwsh") or shutil.which("powershell")
+    if powershell:
+        out = subprocess.run([powershell, "-NoProfile", "-Command", line], capture_output=True, text=True, check=True)
+        assert json.loads(out.stdout) == args
+
+
+def test_resume_prompt_is_safe_to_paste():
+    # Backticks, quotes and $ mean something in one shell or another.
+    for adapter in (ClaudeCodeAdapter(), CodexAdapter()):
+        assert not set("`\"'$\\!") & set(adapter.resume_prompt("abc123"))
+
+
 def test_detect_current_agent():
     assert detect_current_agent({"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s1"}).session_id == "s1"
+    codex = detect_current_agent({"CODEX_THREAD_ID": "t1"})
+    assert (codex.agent, codex.session_id) == ("codex", "t1")
     assert detect_current_agent({}) is None
 
 
@@ -148,7 +196,7 @@ def test_stale_lock_is_reclaimed(svc, claude, work_in_progress):
     _approve(svc, a)
     # Simulate a crash that finished `a` without releasing its lock.
     with svc.store.engine.begin() as c:
-        c.exec_driver_sql("UPDATE handoffs SET status='COMPLETED' WHERE id=?", (a,))
+        c.execute(text("UPDATE handoffs SET status='COMPLETED' WHERE id=:id"), {"id": a})
     _approve(svc, b, "claude-code")
     assert svc.project_status()["handoff_id"] == b
 
@@ -247,6 +295,9 @@ def test_mcp_tools_end_to_end(svc, work_in_progress):
     other = HandoffTools(svc, "codex", session_id="codex-mcp-2")  # a second Codex window
     with pytest.raises(DuplicateAcknowledgment):
         other.resume(hid)
+    # Without an id: the owner gets its briefing again, the other window is told who has it.
+    assert "Before you change anything" in dest.resume()
+    assert "another codex session (codex-mcp-1)" in other.resume()
 
     assert "IN_PROGRESS" in dest.start(hid)
     assert "COMPLETED" in dest.complete(hid, "refill implemented")
@@ -260,6 +311,19 @@ def test_mcp_server_has_no_approval_tools(repo):
         assert not any(w in n for n in names for w in ("approve", "reject", "dispatch", "launch"))
     finally:
         server._handoff_tools.svc.close()
+
+
+def test_mcp_tools_need_no_approval_in_headless_mode(repo):
+    # Codex asks before it calls a tool that may be destructive or reach the
+    # outside world, which is what MCP assumes when a tool doesn't say. In
+    # headless mode nobody can answer, so Codex refused every handoff tool.
+    server = build_server(HandoffConfig.for_project(repo), "codex", session_id="s")
+    try:
+        hints = {t.name: t.annotations for t in asyncio.run(server.list_tools())}
+    finally:
+        server._handoff_tools.svc.close()
+    assert all(h and h.openWorldHint is False and (h.readOnlyHint or h.destructiveHint is False) for h in hints.values())
+    assert {n for n, h in hints.items() if h.readOnlyHint} == {"handoff_inbox", "handoff_verify", "handoff_project_status"}
 
 
 # --------------------------------------------------------------------------- #
@@ -306,7 +370,8 @@ def test_cli_agents_and_connect(repo, capsys, monkeypatch):
 
     assert cli.main(["--project", str(repo), "connect", "codex"]) == 0
     out = capsys.readouterr().out
-    assert "codex mcp add agent-handoff --" in out and "Nothing is changed" in out
+    dashes = '"--"' if os.name == "nt" else "--"  # see shell_join
+    assert f"codex mcp add agent-handoff {dashes} " in out and "Nothing is changed" in out
 
 
 # --------------------------------------------------------------------------- #

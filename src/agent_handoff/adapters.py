@@ -5,8 +5,12 @@ Each coding agent gets an adapter that describes how to reach it through its
 
 * Claude Code: ``claude -p`` (headless), MCP servers (``claude mcp add`` /
   ``.mcp.json``), and ``PreToolUse`` hooks (exit code 2 blocks a tool call).
-* Codex CLI: ``codex exec`` (headless; read-only sandbox by default) and MCP
-  servers (``codex mcp add`` / ``[mcp_servers.<name>]`` in ``config.toml``).
+* Codex CLI: ``codex exec`` (headless; read-only sandbox by default), MCP
+  servers (``codex mcp add`` / ``[mcp_servers.<name>]`` in ``config.toml``)
+  and hooks (``hooks.json``; ``PreToolUse`` exit 2 blocks ``apply_patch``).
+
+Usage monitoring uses each agent's documented hook events; see
+``monitoring.py`` for which signals are trusted and how much.
 
 Every agent always supports the filesystem mailbox, so a handoff never
 depends on an agent being online or installed on this machine.
@@ -18,6 +22,9 @@ explicitly asks via ``handoff launch --execute``.
 
 from __future__ import annotations
 
+import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -38,6 +45,9 @@ class Capability(StrEnum):
     HEADLESS_LAUNCH = "headless_launch"  # agent CLI can be started non-interactively with a prompt
     EDIT_GUARD = "edit_guard"  # agent supports a hook that can block file edits
     SESSION_DETECTION = "session_detection"  # agent exposes its identity to child processes
+    LIMIT_EVENTS = "limit_events"  # agent reports usage-limit errors through a documented hook
+    USAGE_LEVELS = "usage_levels"  # agent reports usage percentages through a documented interface
+    ERROR_EVENTS = "error_events"  # agent reports failed model requests (no structured limit type)
 
 
 @dataclass
@@ -66,6 +76,7 @@ class SetupInstructions:
     mcp_config_snippet: str | None
     guard_snippet: str | None
     notes: list[str] = field(default_factory=list)
+    monitor_snippet: str | None = None
 
 
 class BaseAgentAdapter(ABC):
@@ -75,6 +86,8 @@ class BaseAgentAdapter(ABC):
     executable: ClassVar[str | None] = None
     supports_mcp: ClassVar[bool] = False
     supports_edit_guard: ClassVar[bool] = False
+    usage_capabilities: ClassVar[tuple[Capability, ...]] = ()
+    headless_permissions: ClassVar[str | None] = None  # flags the agent needs to work on a handoff unattended
 
     # ------------------------------------------------------------------ #
     def identity(self, session_id: str | None = None) -> AgentRef:
@@ -100,6 +113,7 @@ class BaseAgentAdapter(ABC):
             caps.append(Capability.MCP)
         if self.supports_edit_guard:
             caps.append(Capability.EDIT_GUARD)
+        caps.extend(self.usage_capabilities)
         if exe and self.headless_command("x") is not None:
             caps.append(Capability.HEADLESS_LAUNCH)
         if type(self).current_session is not BaseAgentAdapter.current_session:
@@ -123,13 +137,16 @@ class BaseAgentAdapter(ABC):
         return False
 
     def resume_prompt(self, handoff_id: str) -> str:
+        """What to tell the agent. No backticks, quotes or ``$``: developers
+        paste this into terminals, where a shell would run or drop those
+        parts (backticks made bash acknowledge the handoff by itself)."""
         return (
             f"A coding task was handed off to you (handoff {handoff_id}) and approved by the developer. "
-            f"Load it by calling the `handoff_resume` MCP tool with handoff_id=\"{handoff_id}\", or by running "
-            f"`handoff resume {handoff_id} --agent {self.agent}`. "
+            f"Load it by calling the handoff_resume MCP tool with handoff_id {handoff_id}, or by running "
+            f"handoff resume {handoff_id} --agent {self.agent} in the project directory. "
             "Read the briefing and the workspace drift report, then inspect the actual files to confirm the "
             "described progress before changing anything. Do not redo completed work. "
-            "Call `handoff_start` when you begin and `handoff_complete` with a summary when you finish. "
+            "Call handoff_start when you begin and handoff_complete with a summary when you finish. "
             "Report any conflict between the checkpoint and the code to the developer."
         )
 
@@ -155,6 +172,8 @@ class ClaudeCodeAdapter(BaseAgentAdapter):
     executable = "claude"
     supports_mcp = True
     supports_edit_guard = True
+    usage_capabilities = (Capability.LIMIT_EVENTS, Capability.USAGE_LEVELS)
+    headless_permissions = f"--permission-mode acceptEdits --allowedTools mcp__{MCP_SERVER_NAME}"
 
     def is_current(self, environ: Mapping[str, str]) -> bool:
         # Claude Code sets CLAUDECODE=1 for commands it runs.
@@ -182,7 +201,7 @@ class ClaudeCodeAdapter(BaseAgentAdapter):
                     "PreToolUse": [
                         {
                             "matcher": "Edit|Write|MultiEdit|NotebookEdit",
-                            "hooks": [{"type": "command", "command": _shell_join([*server_argv[:-3], "guard", "--agent", self.agent])}],
+                            "hooks": [{"type": "command", "command": shell_join([*server_argv[:-3], "guard", "--agent", self.agent])}],
                         }
                     ]
                 }
@@ -194,7 +213,35 @@ class ClaudeCodeAdapter(BaseAgentAdapter):
             mcp_command=["claude", "mcp", "add", "--scope", "project", MCP_SERVER_NAME, "--", *server_argv],
             mcp_config_snippet=f"# .mcp.json (project scope)\n{snippet}",
             guard_snippet=f"# .claude/settings.json: blocks edits while another agent owns this project\n{guard}",
-            notes=["Claude Code asks you to approve project-scoped MCP servers before first use."],
+            notes=[
+                "Claude Code asks you to approve project-scoped MCP servers before first use.",
+                "`claude -p` can't ask you for permission. To let a launched Claude Code use the handoff tools and "
+                f"edit files, pass `handoff launch <id> --execute -- {self.headless_permissions}`.",
+                "Usage levels are only reported to the status line for Claude.ai subscribers (Pro/Max) or a "
+                "gateway spend limit, and only after the first response of a session.",
+            ],
+            monitor_snippet=self._monitor_snippet(server_argv),
+        )
+
+    def _monitor_snippet(self, server_argv: list[str]) -> str:
+        import json
+
+        base = server_argv[:-3]  # [handoff..., --project, root]
+
+        def hook(event: str) -> list[dict]:
+            return [{"hooks": [{"type": "command", "command": shell_join([*base, "hook", self.agent, event])}]}]
+
+        cfg = {
+            "hooks": {"StopFailure": hook("StopFailure"), "UserPromptSubmit": hook("UserPromptSubmit"), "Stop": hook("Stop")},
+            "statusLine": {"type": "command", "command": shell_join([*base, "statusline"])},
+        }
+        return (
+            "# .claude/settings.local.json: usage monitoring\n"
+            "#  StopFailure (error=rate_limit) -> refresh or prepare a checkpoint, waiting for your approval\n"
+            "#  statusLine rate_limits >= 85% -> remind Claude once to save a checkpoint\n"
+            "#  UserPromptSubmit/Stop -> keep the task's prompt and Claude's last message (redacted, local only)\n"
+            "# Already have a status line? Use: statusline --wrap \"<your command>\"\n"
+            + json.dumps(cfg, indent=2)
         )
 
 
@@ -204,6 +251,17 @@ class CodexAdapter(BaseAgentAdapter):
     display_name = "Codex CLI"
     executable = "codex"
     supports_mcp = True
+    supports_edit_guard = True
+    usage_capabilities = (Capability.ERROR_EVENTS,)
+    headless_permissions = "--sandbox workspace-write"
+
+    def is_current(self, environ: Mapping[str, str]) -> bool:
+        return self.current_session(environ) is not None
+
+    def current_session(self, environ: Mapping[str, str]) -> str | None:
+        # Codex sets this for the commands it runs (not for MCP servers), so
+        # that scripts can recognize the thread they run in.
+        return environ.get("CODEX_THREAD_ID") or None
 
     def headless_command(self, handoff_id: str) -> list[str] | None:
         exe = self.find_executable() or "codex"
@@ -220,13 +278,39 @@ class CodexAdapter(BaseAgentAdapter):
                 "# ~/.codex/config.toml (or .codex/config.toml in a trusted project)\n"
                 f"[mcp_servers.{MCP_SERVER_NAME}]\ncommand = {_toml_str(server_argv[0])}\nargs = [{args}]"
             ),
-            guard_snippet=None,
+            guard_snippet=self._hooks_snippet(
+                "blocks file edits (apply_patch) while another agent owns this project",
+                {
+                    "PreToolUse": [
+                        {
+                            "matcher": "apply_patch|Edit|Write",
+                            "hooks": [{"type": "command", "command": _codex_hook([*server_argv[:-3], "guard", "--agent", self.agent])}],
+                        }
+                    ]
+                },
+            ),
             notes=[
                 "`codex exec` runs read-only by default. To let a launched Codex edit files, pass "
-                "`handoff launch <id> --execute -- --sandbox workspace-write`.",
-                "No documented Codex hook for blocking edits was found; the project lock is enforced "
-                "through the handoff tools only.",
+                f"`handoff launch <id> --execute -- {self.headless_permissions}`.",
+                "Codex only runs a project's hooks if you trust the project and have reviewed and trusted the hooks: "
+                "open `/hooks` in Codex after adding them. Until then the edit guard does nothing.",
+                "Codex documents no structured usage-limit event. A failed model request whose message mentions "
+                "a limit is recorded as *possible* exhaustion (heuristic) and does not create a checkpoint by default.",
             ],
+            monitor_snippet=self._hooks_snippet(
+                "usage monitoring (failed requests, interrupts, prompt and last message)",
+                {ev: [{"hooks": [{"type": "command", "command": _codex_hook([*server_argv[:-3], "hook", self.agent, ev])}]}]
+                 for ev in ("PostModelRequest", "Interrupt", "UserPromptSubmit", "Stop")},
+            ),
+        )
+
+    @staticmethod
+    def _hooks_snippet(purpose: str, hooks: dict) -> str:
+        import json
+
+        return (
+            f"# .codex/hooks.json (trusted project) or ~/.codex/hooks.json: {purpose}\n"
+            + json.dumps({"hooks": hooks}, indent=2)
         )
 
 
@@ -278,5 +362,25 @@ def _toml_str(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _shell_join(argv: list[str]) -> str:
-    return " ".join(f'"{a}"' if (" " in a or "\\" in a) else a for a in argv)
+def _codex_hook(argv: list[str]) -> str:
+    """Codex runs hooks in the user's own shell, on Windows PowerShell. For
+    PowerShell a line that starts with a quoted path is text, not a command."""
+    if os.name != "nt":
+        return shell_join(argv)
+    quoted = [a if re.fullmatch(r"[\w:\\./~+-]+", a) else "'" + a.replace("'", "''") + "'" for a in argv]
+    return " ".join(quoted) if quoted == argv else "& " + " ".join(quoted)
+
+
+def shell_join(argv: list[str]) -> str:
+    """One command line, for hook settings and for the developer to paste."""
+    if os.name != "nt":
+        return shlex.join(argv)
+
+    def quote(arg: str) -> str:
+        # PowerShell keeps a bare -- from programs that npm installed.
+        if arg and arg != "--" and not re.search(r"[^\w@%+=:,./-]", arg):
+            return arg
+        # Backslashes in front of a quote are doubled, also of the closing one.
+        return '"' + re.sub(r'(\\*)("|\Z)', lambda m: m[1] * 2 + ('\\"' if m[2] else ""), arg) + '"'
+
+    return " ".join(quote(a) for a in argv)
