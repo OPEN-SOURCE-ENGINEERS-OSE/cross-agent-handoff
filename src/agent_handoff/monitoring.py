@@ -34,7 +34,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from .models import AgentRef, CheckpointInput, HandoffPackage, HandoffTrigger
+from .models import AgentRef, CheckpointInput, HandoffPackage, HandoffTrigger, TaskState
 
 
 class UsageSignal(StrEnum):
@@ -289,18 +289,23 @@ def input_from_package(pkg: HandoffPackage, changed_now: Collection[str] = ()) -
     )
 
 
-def automatic_input(agent: AgentRef, event: UsageEvent, context: dict[str, Any] | None) -> CheckpointInput:
+def automatic_input(
+    agent: AgentRef, event: UsageEvent, context: dict[str, Any] | None, current: HandoffPackage | None = None
+) -> CheckpointInput:
     """A checkpoint written by the system, from what is reliably known: the
     session's first prompt, the agent's last message, and (added later by
-    the service) the real workspace state. Clearly labelled as such."""
+    the service) the real workspace state. Clearly labelled as such.
+    ``current``: the handoff the agent was working on, if there is one."""
     ctx = context or {}
     first = (ctx.get("first_prompt") or "").strip()
     last_prompt = (ctx.get("last_prompt") or "").strip()
     last_msg = (ctx.get("last_agent_message") or "").strip()
-    objective = first.splitlines()[0][:300] if first else f"Continue the interrupted {agent.agent} session"
     summary = [f"Automatic checkpoint written by the handoff system, not by {agent.agent}: {event.summary}"]
     if last_msg:
         summary.append(f"Last message from {agent.agent} before it stopped:\n{last_msg[:3000]}")
+    if current:
+        return _passed_on(agent, current, summary, [first, last_prompt])
+    objective = first.splitlines()[0][:300] if first else f"Continue the interrupted {agent.agent} session"
     instructions = first or None
     if last_prompt and last_prompt != first:
         instructions = f"{first}\n\nMost recent request:\n{last_prompt}" if first else last_prompt
@@ -309,9 +314,42 @@ def automatic_input(agent: AgentRef, event: UsageEvent, context: dict[str, Any] 
         original_instructions=instructions,
         summary="\n\n".join(summary),
         status="interrupted",
-        next_steps=[
-            "Read the diff and the modified files to work out what was already done",
-            "Compare against the original instructions to find what remains",
-            "Confirm your plan with the developer if the remaining work is unclear",
-        ],
+        next_steps=_FIND_OUT_WHAT_REMAINS,
+    )
+
+
+_FIND_OUT_WHAT_REMAINS = [
+    "Read the diff and the modified files to work out what was already done",
+    "Compare against the original instructions to find what remains",
+    "Confirm your plan with the developer if the remaining work is unclear",
+]
+
+
+def _passed_on(agent: AgentRef, current: HandoffPackage, summary: list[str], prompts: list[str]) -> CheckpointInput:
+    """The agent stopped while working on a handoff itself. Its session was
+    only told to continue that handoff, so the task has to come from there."""
+    short = current.handoff_id[:12]
+    summary.append(
+        f"{agent.agent} was working on handoff {short} from {current.source_agent.agent}. The task and the lists "
+        "of completed and open work come from there; some of the open work may be done by now."
+    )
+    if current.task.summary:
+        summary.append(f"Summary of handoff {short}:\n{current.task.summary[:2000]}")
+    instructions = [current.task.original_instructions or ""]
+    if current.continuation_instructions:
+        instructions.append(f"The developer's instructions for handoff {short}:\n{current.continuation_instructions}")
+    # The prompt that starts a handoff names it, and says nothing else.
+    asked = [p for p in dict.fromkeys(prompts) if p and current.handoff_id not in p]
+    if asked:
+        instructions.append(f"Requests made to {agent.agent} since then:\n" + "\n\n".join(asked))
+    return input_from_package(current).model_copy(
+        update={
+            "original_instructions": "\n\n".join(i for i in instructions if i) or None,
+            "summary": "\n\n".join(summary),
+            "status": TaskState.INTERRUPTED,
+            "next_steps": list(dict.fromkeys([*_FIND_OUT_WHAT_REMAINS, *current.next_steps])),
+            # Both describe the workspace as it was before this agent started.
+            "test_results": [],
+            "files_touched": [],
+        }
     )

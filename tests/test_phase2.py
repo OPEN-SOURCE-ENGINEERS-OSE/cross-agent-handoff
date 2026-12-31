@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -103,8 +104,27 @@ def test_commands_survive_the_shell(monkeypatch):
         assert json.loads(out.stdout) == args
     with monkeypatch.context() as m:
         m.setattr(adapters_mod.os, "name", "nt")
-        line = shell_join(["handoff", "--project", r"D:\Open Source\R&D", "D:\\", 'say "hi"', "guard"])
-    assert line == r'''handoff --project "D:\Open Source\R&D" "D:\\" "say \"hi\"" guard'''
+        line = shell_join(["codex", "add", "--", r"D:\Open Source\R&D", "D:\\", 'say "hi"', "guard"])
+    assert line == r'''codex add "--" "D:\Open Source\R&D" "D:\\" "say \"hi\"" guard'''
+
+
+def test_codex_hooks_run_in_powershell(monkeypatch):
+    """Codex runs hooks in PowerShell on Windows, which only prints a line
+    that starts with a quoted path: no edit guard, no monitoring."""
+    args = ["plain", "with space", "R&D", "it's", "(new)", "$HOME", "`x`", "back\\slash"]
+    code = "import json, sys; print(json.dumps(sys.argv[1:]))"
+    with monkeypatch.context() as m:
+        m.setattr(adapters_mod.os, "name", "nt")
+        simple = adapters_mod._codex_hook([r"C:\py\handoff.exe", "--project", r"D:\code", "guard"])
+        spaces = adapters_mod._codex_hook([r"C:\my py\handoff.exe", "--project", r"D:\it's", "guard"])
+        line = adapters_mod._codex_hook([sys.executable, "-c", code, *args])
+    assert simple == r"C:\py\handoff.exe --project D:\code guard"  # also right for cmd.exe
+    assert spaces == r"& 'C:\my py\handoff.exe' --project 'D:\it''s' guard"
+
+    powershell = shutil.which("pwsh") or shutil.which("powershell")
+    if powershell:
+        out = subprocess.run([powershell, "-NoProfile", "-Command", line], capture_output=True, text=True, check=True)
+        assert json.loads(out.stdout) == args
 
 
 def test_resume_prompt_is_safe_to_paste():
@@ -291,6 +311,19 @@ def test_mcp_server_has_no_approval_tools(repo):
         assert not any(w in n for n in names for w in ("approve", "reject", "dispatch", "launch"))
     finally:
         server._handoff_tools.svc.close()
+
+
+def test_mcp_tools_need_no_approval_in_headless_mode(repo):
+    # Codex asks before it calls a tool that may be destructive or reach the
+    # outside world, which is what MCP assumes when a tool doesn't say. In
+    # headless mode nobody can answer, so Codex refused every handoff tool.
+    server = build_server(HandoffConfig.for_project(repo), "codex", session_id="s")
+    try:
+        hints = {t.name: t.annotations for t in asyncio.run(server.list_tools())}
+    finally:
+        server._handoff_tools.svc.close()
+    assert all(h and h.openWorldHint is False and (h.readOnlyHint or h.destructiveHint is False) for h in hints.values())
+    assert {n for n, h in hints.items() if h.readOnlyHint} == {"handoff_inbox", "handoff_verify", "handoff_project_status"}
 
 
 # --------------------------------------------------------------------------- #

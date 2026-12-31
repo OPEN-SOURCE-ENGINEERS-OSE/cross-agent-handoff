@@ -114,6 +114,7 @@ When a coding agent hits a usage limit, gets interrupted, or you just want to sw
 - Tools: `handoff_checkpoint`, `handoff_inbox`, `handoff_resume`, `handoff_start`, `handoff_complete`, `handoff_verify`, `handoff_project_status`.
 - **There is deliberately no tool to approve, reject, dispatch or launch.** Those stay developer-only.
 - Each agent session starts its own server process, so that process acts as the session identity for acknowledgment and ownership.
+- The tools declare that they only read or add local records. Without that, Codex asks before every call, and refuses them all in headless mode, where nobody can answer.
 - MCP is used only for interoperability. The state machine and storage stay in the core service.
 
 ### 10. One agent per project (project lock)
@@ -130,7 +131,10 @@ When a coding agent hits a usage limit, gets interrupted, or you just want to sw
 
 ### 12. Opt-in headless launch
 - `handoff launch <id>` prints the official headless command. `--execute` runs it in the foreground so you see everything. It is developer-only, like `approve`.
-- Extra agent flags go after `--`, for example `handoff launch <id> --execute -- --sandbox workspace-write` lets Codex edit files. Nothing grants permissions by default.
+- Extra agent flags go after `--`. Nothing grants permissions by default, and an agent that runs like this can't ask you for them, so it needs them up front:
+  - Codex, to edit files: `handoff launch <id> --execute -- --sandbox workspace-write`
+  - Claude Code, to use the handoff tools and edit files: `handoff launch <id> --execute -- --permission-mode acceptEdits --allowedTools mcp__agent-handoff`
+- When the agent ends, you see whether it picked up and completed the handoff. If it quit with an error before that, for example at a usage limit, its work is saved as a new handoff that waits for your approval.
 
 ### 13. Web UI
 A local React app, served by `handoff serve` at `http://127.0.0.1:8765/`:
@@ -174,7 +178,7 @@ Codex documents no structured usage-limit event, so for Codex nothing is ever re
 ### 15. What happens, step by step (Claude Code)
 
 1. **Before the limit:** the status line reports usage. Crossing 85% records a *possible exhaustion* event (once per reset window), and the next prompt carries a one-time reminder to Claude (`UserPromptSubmit` hook) to save a checkpoint with `handoff_checkpoint`. The reminder says plainly that this does not hand anything off.
-2. **At the limit:** `StopFailure` with `rate_limit` arrives. If Claude already saved a checkpoint, the system **refreshes** it against the current workspace and marks the trigger `usage_limit`, keeping Claude's own words. If not, the system **prepares an automatic checkpoint** from what is reliably known: the git state, the session's first prompt and Claude's last message (kept from the `Stop` hook). It's clearly labelled `AUTO_CHECKPOINT`: written by the system, not the agent. If the limit stops several sessions before any of them saved one, each gets its own.
+2. **At the limit:** `StopFailure` with `rate_limit` arrives. If Claude already saved a checkpoint, the system **refreshes** it against the current workspace and marks the trigger `usage_limit`, keeping Claude's own words. If not, the system **prepares an automatic checkpoint** from what is reliably known: the git state, the session's first prompt and Claude's last message (kept from the `Stop` hook). It's clearly labelled `AUTO_CHECKPOINT`: written by the system, not the agent. If the limit stops several sessions before any of them saved one, each gets its own. If the session was working on a handoff itself, the automatic checkpoint takes over that handoff's task, your instructions and its open work, so a chain of handoffs doesn't lose the task.
 3. **Either way the handoff waits in `PENDING_APPROVAL`.** No destination is chosen and nothing is delivered. You review it in `handoff show`, the web UI or the dashboard, exactly like a manual handoff.
 
 Manual handoff still works everywhere, and it's the only path for agents without signals: **New handoff** in the web UI, or `handoff checkpoint` in a terminal.
@@ -281,6 +285,7 @@ handoff checkpoint --agent claude-code --from progress.json --test-command "pyte
 ```bash
 handoff list
 handoff show <id>
+handoff diff <id>          # the changes themselves, secrets removed
 handoff approve <id> --to codex --instructions "Fix the failing burst test first"
 # or: handoff reject <id> --reason "..."   /   handoff cancel <id>
 ```
@@ -384,8 +389,14 @@ Side exits: `REJECTED` and `CANCELLED` (terminal), and `FAILED` (for example on 
 ## Tests
 
 ```bash
-python -m pytest -q        # 225 passed (backend, about 1 to 4 minutes)
+python -m pytest -q        # 253 passed, 6 skipped (backend, about 1 to 4 minutes)
 cd frontend && npm test    # 17 passed (timeline, formatting, review and usage logic)
+```
+
+The skipped tests run complete handoffs between the real Claude Code and Codex. They need both programs installed, but no account:
+
+```bash
+AGENT_HANDOFF_REAL_AGENTS=1 python -m pytest tests/test_real_agents.py
 ```
 
 | Scenario | Covered by |
@@ -394,6 +405,7 @@ cd frontend && npm test    # 17 passed (timeline, formatting, review and usage l
 | Checkpoint is created; repository untouched | `test_manual_handoff_creates_checkpoint`, `test_checkpoint_does_not_modify_repository` |
 | Claude Code reaches a usage limit during a task | `test_limit_without_checkpoint_prepares_automatic_one`, `test_limit_refreshes_the_agents_own_checkpoint`, `test_hook_stop_failure_creates_checkpoint` |
 | A limit is never claimed without a provider signal | `test_other_claude_errors_are_interruptions_not_limits`, `test_codex_limit_text_is_only_a_heuristic`, `test_heuristic_and_threshold_signals_do_not_checkpoint_by_default` |
+| Second limit in a chain of handoffs: the task is passed on | `test_limit_while_working_on_a_handoff_passes_its_task_on`, `test_limit_in_another_session_does_not_take_that_task` |
 | One limit stops several sessions, or the same session twice | `test_each_session_stopped_by_the_limit_gets_its_own_checkpoint`, `test_second_limit_rewrites_an_automatic_checkpoint` |
 | Near-limit reminder, once per window | `test_reminder_once_per_window_and_skipped_after_checkpoint`, `test_threshold_events_deduplicated_per_reset_window` |
 | Monitoring hooks never break the agent | `test_hook_never_fails_the_agent`, `test_codex_stop_hook_prints_json` |
@@ -415,10 +427,12 @@ cd frontend && npm test    # 17 passed (timeline, formatting, review and usage l
 | Two agents attempt to modify the same project | `test_project_lock_prevents_two_agents`, `test_cli_guard_blocks_other_agent`, `test_stale_lock_is_reclaimed` |
 | Destination fails to acknowledge, then retry or another agent | `test_ack_timeout_then_reassign`, `test_stale_ack_after_reopen_rejected` |
 | Adapters detect capabilities and use documented commands | `test_detect_*`, `test_headless_commands_use_documented_entry_points`, `test_setup_instructions` |
-| Agents work through MCP; no approval over MCP | `test_mcp_tools_end_to_end`, `test_mcp_server_has_no_approval_tools` |
+| Agents work through MCP, also in headless mode; no approval over MCP | `test_mcp_tools_end_to_end`, `test_mcp_tools_need_no_approval_in_headless_mode`, `test_mcp_server_has_no_approval_tools` |
+| The real Claude Code and Codex take over, finish, hit a limit, and respect the edit guard | `test_real_agents.py` (off by default) |
+| Launch says what the agent did, and saves its work if it quits | `test_launched_agent_*` |
 | Opt-in launch is developer-only | `test_launch_command_and_execution`, `test_cli_launch_prints_by_default_and_refuses_inside_agent` |
 | Upgrading a Phase 1 store | `test_phase1_store_is_migrated` |
-| Mistakes on the command line; printed commands are safe to paste | `test_cli_errors.py`, `test_commands_survive_the_shell` |
+| Mistakes on the command line; printed commands are safe to paste | `test_cli_errors.py`, `test_commands_survive_the_shell`, `test_codex_hooks_run_in_powershell` |
 | Web UI API: token check, host check, diff, UI serving | `test_api.py` (`test_auth_check`, `test_rejects_foreign_host_header`, `test_serves_built_ui`, ...) |
 | Test command output doesn't show up as drift | `test_test_command_output_does_not_cause_drift` |
 | Timeline shows where a handoff waits or failed | `frontend/src/logic.test.ts` |
@@ -433,10 +447,11 @@ cd frontend && npm test    # 17 passed (timeline, formatting, review and usage l
 ## Known limitations
 
 - **Usage-limit detection is only as good as the providers' signals.** Claude Code's `rate_limit` doesn't say *which* limit (5-hour, 7-day or an API 429). Usage percentages reach the status line only for Pro/Max subscribers or a gateway spend limit, and only after the first response. Codex has no structured limit signal at all, so Codex limits are only ever *possible* (heuristic) and don't create checkpoints by default.
-- **An automatic checkpoint knows less than one the agent writes.** It has the real file changes, the first prompt and the agent's last message, but no list of completed or remaining tasks. That's why the agent is reminded near the limit, and why the automatic one is labelled for careful review.
+- **An automatic checkpoint knows less than one the agent writes.** It has the real file changes, the first prompt and the agent's last message, but no list of completed or remaining tasks, unless the agent was working on a handoff that had them. That's why the agent is reminded near the limit, and why the automatic one is labelled for careful review.
+- **Claude Code doesn't report a limit in headless mode.** `claude -p` quits without waiting for the `StopFailure` hook, so nothing is saved. `handoff launch --execute` saves the work itself; if you start `claude -p` another way, run `handoff checkpoint` afterwards.
 - **An agent can't be woken up by the system.** Delivery is to the mailbox. The agent picks it up when you start it (MCP `handoff_resume` or the CLI) or when you run `handoff launch --execute`.
 - **Only Claude Code and Codex are auto-detected.** Codex says so only in the commands it runs, and only since version 0.95. Older versions and other agents have to be named with `--agent`, and `approve` and `serve` can't tell them from you (`approve` still needs a terminal). Both agents can now be edit-guarded with a hook.
-- **The adapters haven't been run against live `claude` / `codex` installs in CI.** They're tested against the documented command shapes.
+- **CI doesn't run the real `claude` and `codex` programs.** It tests against the documented command shapes. `tests/test_real_agents.py` runs both programs with a local stand-in for the models; both change often, so run it before a release. It needs Linux or macOS and has only been run on Linux so far. It can't show how well a real model follows a briefing.
 - **The approval checks are a safeguard, not a sandbox.** An agent running as the same OS user could in theory get around the terminal check.
 - **Redaction is pattern-based.** Unusual custom secret formats may not be recognized; sensitive files are excluded by name.
 - **Expiry and recovery run lazily.** They run whenever the tool is used, at `handoff serve` startup, and on `handoff doctor`; there is no background job.

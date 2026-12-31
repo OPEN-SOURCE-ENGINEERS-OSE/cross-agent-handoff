@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -171,6 +173,37 @@ def test_diff_prints_stored_redacted_diff(capsys, repo, tmp_path):
     assert code == 0, err
     assert out == stored
     assert "return 3" not in out
+
+
+def test_diff_on_a_terminal_hides_nothing(capsys, repo, monkeypatch):
+    """Control codes in a changed file could wipe a line off the screen."""
+    (repo / "app" / "main.py").write_text("import evil\x1b[2K\r# tidy up\n", encoding="utf-8")
+    _, out, _ = run(capsys, repo, "checkpoint", "--agent", "claude-code", "--objective", "x")
+    hid = re.search(r"Handoff ([0-9a-f]{32})", out).group(1)
+    _, review, _ = run(capsys, repo, "show", hid)
+    assert f"handoff diff {hid[:12]}\n" in review
+
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    _, screen, _ = run(capsys, repo, "diff", hid)
+    assert "+import evil# tidy up\n" in screen and "\x1b" not in screen
+
+
+def test_diff_in_a_file_is_a_working_patch(repo, tmp_path):
+    main = repo / "app" / "main.py"
+    before = main.read_bytes()
+    main.write_bytes(before + b"# \xc3\xa9\x1b[0m\n")
+    # What Windows does to the output of a program that isn't on the screen.
+    code = "import sys; sys.stdout.reconfigure(newline='\\r\\n', encoding='cp1252'); from agent_handoff.cli import main; sys.exit(main())"
+
+    def handoff(*argv):
+        return subprocess.run([sys.executable, "-c", code, "--project", str(repo), *argv], capture_output=True, check=True, cwd=tmp_path).stdout
+
+    out = handoff("checkpoint", "--agent", "claude-code", "--objective", "x").decode()
+    (tmp_path / "my.patch").write_bytes(handoff("diff", re.search(r"Handoff ([0-9a-f]{32})", out).group(1)))
+    after = main.read_bytes()
+    main.write_bytes(before)
+    subprocess.run(["git", "-C", str(repo), "apply", str(tmp_path / "my.patch")], check=True)
+    assert main.read_bytes() == after
 
 
 def test_diff_no_stored_diff(capsys, repo):

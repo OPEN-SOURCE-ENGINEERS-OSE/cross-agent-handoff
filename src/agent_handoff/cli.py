@@ -15,6 +15,7 @@ import getpass
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 from pydantic import ValidationError
+from sqlalchemy.exc import DBAPIError
 
 from .adapters import all_adapters, default_server_argv, get_adapter, shell_join
 from .agents import UnknownAgent, detect_current_agent, known_agents, resolve_agent, running_inside_agent
@@ -152,6 +154,8 @@ def _print_review(pkg: HandoffPackage, s: HandoffSummary) -> None:
         flag = "" if c.provenance == Provenance.VERIFIED else f"  <{c.provenance_label}>"
         sens = "  <sensitive: content withheld>" if c.sensitive else ""
         p(f"  {c.change_label:<10} {c.path}{flag}{sens}")
+    if ws.git_diff_reference:
+        p(f"  To read the changes: handoff diff {s.handoff_id[:12]}" + (f" --revision {pkg.checkpoint_revision}" if latest else ""))
     if pkg.decisions:
         p("Decisions:")
         for d in pkg.decisions:
@@ -318,6 +322,10 @@ def cmd_diff(args: argparse.Namespace) -> int:
     if sha256_text(text) != ref.sha256:
         raise HandoffError("stored diff does not match the checkpoint hash")
     svc.redactor.assert_no_secrets(text)
+    if sys.stdout.isatty():
+        text = _TERMINAL_CODES.sub("", text)
+    else:
+        sys.stdout.reconfigure(newline="")  # type: ignore[union-attr]  # Windows would change the line ends of a patch
     print(text, end="")
     return 0
 
@@ -351,6 +359,9 @@ def cmd_approve(args: argparse.Namespace) -> int:
     summary = svc.get_summary(hid)
     if summary.status != HandoffStatus.PENDING_APPROVAL:
         raise HandoffError(f"handoff is {summary.status.value}, not PENDING_APPROVAL")
+    owner = svc.project_status()
+    if owner["locked"] and owner["status"] in _CLOSE_WITH:  # say so before the developer reads and confirms
+        raise ProjectBusy(svc.project_id, owner["handoff_id"], owner["agent"], owner["status"])
     dest = resolve_agent(args.to)
     instructions = args.instructions
     if args.instructions_file:
@@ -383,6 +394,15 @@ def cmd_approve(args: argparse.Namespace) -> int:
     print(f"Delivered to {dest.agent}'s mailbox: {path}")
     _print_next_steps(svc, hid, dest.agent)
     return 0
+
+
+# How the developer ends a handoff that still owns the project.
+_CLOSE_WITH = {
+    HandoffStatus.APPROVED: "handoff cancel {id}",
+    HandoffStatus.DISPATCHED: "handoff cancel {id}",
+    HandoffStatus.ACKNOWLEDGED: 'handoff fail {id} --reason "..."',
+    HandoffStatus.IN_PROGRESS: 'handoff fail {id} --reason "..."',
+}
 
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
@@ -733,14 +753,56 @@ def cmd_launch(args: argparse.Namespace) -> int:
     extra = args.extra
     cmd = svc.launch_command(hid, extra)
     if not args.execute:
+        # The short name, because PowerShell doesn't run a line that starts
+        # with a quoted path. `launch_command` found it on PATH.
+        name = Path(cmd[0]).stem
         print("Headless command (not run; add --execute to run it here):")
-        print("  " + shell_join(cmd))
+        print("  " + shell_join([name if shutil.which(name) else cmd[0], *cmd[1:]]))
+        if not extra:
+            _print_permissions_hint(svc, hid)
         return 0
     if _refuse_unless_developer("launch an agent"):
         return 3
+    launched_at = svc.now()
     code = svc.launch(hid, actor=_actor(), extra_args=extra)
-    print(f"\n{cmd[0]} exited with code {code}. Check progress with: handoff show {hid[:12]}")
+    _print_launch_result(svc, hid, code, launched_at)
     return code
+
+
+def _print_permissions_hint(svc: HandoffService, hid: str) -> None:
+    adapter = get_adapter(svc.get_summary(hid).destination_agent.agent)  # type: ignore[union-attr]
+    if adapter and adapter.headless_permissions:
+        print(f"\n{adapter.display_name} can't ask you for permission when it runs like this. To let it work on the files:")
+        print(f"  handoff launch {hid[:12]} --execute -- {adapter.headless_permissions}")
+
+
+def _print_launch_result(svc: HandoffService, hid: str, code: int, launched_at: datetime) -> None:
+    """An exit code alone doesn't say whether the agent took the handoff."""
+    s = svc.get_summary(hid)
+    adapter = get_adapter(s.destination_agent.agent)  # type: ignore[union-attr]
+    name, short = adapter.display_name if adapter else "The agent", hid[:12]
+    print("")
+    if s.status == HandoffStatus.COMPLETED:
+        print(f"{name} completed handoff {short}.")
+    elif s.status == HandoffStatus.DISPATCHED:
+        print(f"{name} ended (exit code {code}) without picking up handoff {short}. It is still waiting for it.")
+        _print_permissions_hint(svc, hid)
+    elif s.status not in (HandoffStatus.ACKNOWLEDGED, HandoffStatus.IN_PROGRESS):
+        print(f"{name} ended (exit code {code}). Handoff {short} is {s.status.value}.")
+    elif code == 0:
+        print(f"{name} ended without completing handoff {short}, which is still {s.status.value}.")
+        print(f"If the work is not finished, continue in {name}, or close it: {_CLOSE_WITH[s.status].format(id=short)}")
+    else:
+        from .usage import UsageMonitor
+
+        print(f"{name} quit (exit code {code}) before completing handoff {short}, for example at a usage limit.")
+        saved = UsageMonitor(svc).launched_agent_quit(s, code, launched_at)
+        if saved:
+            print(f"Its work so far is saved as handoff {saved[:12]}. To pass it on, close the old one and approve it:")
+            print(f"  {_CLOSE_WITH[s.status].format(id=short)}")
+            print(f"  handoff approve {saved[:12]} --to <agent>")
+        else:
+            print("Its work so far could not be saved (see `handoff usage`). The files are still in the project.")
 
 
 def cmd_reopen(args: argparse.Namespace) -> int:
@@ -1022,13 +1084,23 @@ def main(argv: list[str] | None = None) -> int:
     args.extra = extra
     try:
         return args.fn(args)
+    except ProjectBusy as e:
+        print(f"error: {e}", file=sys.stderr)
+        if e.owner_status in _CLOSE_WITH:
+            print(f"  {_CLOSE_WITH[HandoffStatus(e.owner_status)].format(id=e.owner_handoff[:12])}", file=sys.stderr)
+        return 2
+    except DBAPIError as e:  # e.g. read-only in an agent's sandbox, or PostgreSQL doesn't answer
+        reason = (str(e.orig).splitlines() or ["unknown error"])[0]
+        print(f"error: the handoff store can't be used: {reason}", file=sys.stderr)
+        if "readonly" in reason:
+            print("In a read-only sandbox, use the handoff MCP tools instead, or allow writing to the project.", file=sys.stderr)
+        return 2
     except (
         HandoffError,
         NotFound,
         UnknownAgent,
         InvalidTransition,
         ConcurrentModification,
-        ProjectBusy,
         SecretLeakError,
         ValidationError,
         json.JSONDecodeError,
